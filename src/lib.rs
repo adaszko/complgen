@@ -8,6 +8,7 @@ pub mod bash;
 pub mod check;
 pub mod dfa;
 pub mod fish;
+pub mod intern;
 pub mod parse;
 pub mod pwsh;
 pub mod regex;
