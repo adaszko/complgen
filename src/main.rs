@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::process::exit;
+use std::rc::Rc;
 
 use anyhow::Context;
 use clap::Parser;
@@ -10,6 +12,7 @@ use complgen::parse::{Grammar, HumanSpan, Shell};
 
 use complgen::check::ValidGrammar;
 use complgen::dfa::{DFA, diagnostic_display_input};
+use complgen::intern::Interner;
 use complgen::regex::{Regex, RegexInternPool};
 use complgen::{Error, bash, fish, pwsh, zsh};
 
@@ -134,7 +137,13 @@ impl WarnMsg {
     }
 }
 
-fn handle_error(e: Error, path: &str, source: &str, command: &str) -> anyhow::Result<()> {
+fn handle_error(
+    e: Error,
+    path: &str,
+    source: &str,
+    command: &str,
+    interner: Rc<RefCell<Interner>>,
+) -> anyhow::Result<()> {
     match e {
         Error::ParseError(span) => {
             let err = ErrMsg::new("Parse error").error(&span, source, "");
@@ -204,7 +213,7 @@ fn handle_error(e: Error, path: &str, source: &str, command: &str) -> anyhow::Re
             let joined_path = {
                 let mut buf = String::new();
                 for (i, inp) in path.iter().enumerate() {
-                    diagnostic_display_input(&mut buf, inp)?;
+                    diagnostic_display_input(&mut buf, inp, Rc::clone(&interner))?;
                     if i < path.len() - 1 {
                         buf.push(' ');
                     }
@@ -214,7 +223,7 @@ fn handle_error(e: Error, path: &str, source: &str, command: &str) -> anyhow::Re
             eprintln!("error: DFA Ambiguity:");
             for input in ambiguous_inputs {
                 let mut buffer = String::new();
-                diagnostic_display_input(&mut buffer, &input)?;
+                diagnostic_display_input(&mut buffer, &input, Rc::clone(&interner))?;
                 if joined_path.is_empty() {
                     eprintln!("  {command} {buffer}");
                 } else {
@@ -226,32 +235,29 @@ fn handle_error(e: Error, path: &str, source: &str, command: &str) -> anyhow::Re
             let joined_path = {
                 let mut buf = String::new();
                 for (i, inp) in path.iter().enumerate() {
-                    diagnostic_display_input(&mut buf, inp)?;
+                    diagnostic_display_input(&mut buf, inp, Rc::clone(&interner))?;
                     if i < path.len() - 1 {
                         buf.push(' ');
                     }
                 }
                 buf
             };
+            let interner = interner.borrow();
+            let literal = interner.lookup(literal);
+            let left_descr = interner.lookup(left_descr);
+            let right_descr = interner.lookup(right_descr);
             eprintln!("error: Conflicting descriptions:");
             eprintln!();
             if joined_path.is_empty() {
-                eprintln!("{command} {literal} {:?}", left_descr.as_str());
-                eprintln!("{command} {literal} {:?}", right_descr.as_str());
+                eprintln!("{command} {literal} {left_descr:?}");
+                eprintln!("{command} {literal} {right_descr:?}");
             } else {
-                eprintln!(
-                    "{command} {joined_path} {literal} {:?}",
-                    left_descr.as_str()
-                );
-                eprintln!(
-                    "{command} {joined_path} {literal} {:?}",
-                    right_descr.as_str()
-                );
+                eprintln!("{command} {joined_path} {literal} {left_descr:?}");
+                eprintln!("{command} {joined_path} {literal} {right_descr:?}");
             }
             eprintln!();
             eprintln!(
-                "Hint: If the trailing literals (i.e. {:?}) are indeed equivalent, please annotate all of them with the same description to get rid of this error.",
-                literal.as_str(),
+                "Hint: If the trailing literals (i.e. {literal:?}) are indeed equivalent, please annotate all of them with the same description to get rid of this error.",
             );
         }
         e => {
@@ -287,8 +293,9 @@ fn aot(args: &Cli) -> anyhow::Result<()> {
 
     let grammar = match Grammar::parse(&input) {
         Ok(grammar) => grammar,
-        Err(e) => return handle_error(e, usage_file_path, &input, "dummy"),
+        Err(e) => return handle_error(e, usage_file_path, &input, "dummy", Rc::default()),
     };
+    let interner = Rc::clone(&grammar.interner);
 
     let (shell, path) = match (&args.bash, &args.fish, &args.zsh, &args.pwsh) {
         (Some(path), None, None, None) => (Shell::Bash, path),
@@ -304,7 +311,7 @@ fn aot(args: &Cli) -> anyhow::Result<()> {
 
     let mut validated = match ValidGrammar::from_grammar(grammar, shell) {
         Ok(validated) => validated,
-        Err(e) => return handle_error(e, usage_file_path, &input, "dummy"),
+        Err(e) => return handle_error(e, usage_file_path, &input, "dummy", interner),
     };
 
     let mut subword_regexes = RegexInternPool::default();
@@ -319,7 +326,7 @@ fn aot(args: &Cli) -> anyhow::Result<()> {
 
     let regex = match Regex::from_valid_grammar(&validated, &mut subword_regexes) {
         Ok(regex) => regex,
-        Err(e) => return handle_error(e, usage_file_path, &input, &command),
+        Err(e) => return handle_error(e, usage_file_path, &input, &command, interner),
     };
 
     if !validated.undefined_nonterminals.is_empty() {
@@ -360,7 +367,7 @@ fn aot(args: &Cli) -> anyhow::Result<()> {
 
     let dfa = match DFA::from_regex_raw(regex, &subword_regexes) {
         Ok(dfa) => dfa,
-        Err(e) => return handle_error(e, usage_file_path, &input, &command),
+        Err(e) => return handle_error(e, usage_file_path, &input, &command, interner),
     };
 
     let dfa = dfa.minimize();
@@ -378,7 +385,7 @@ fn aot(args: &Cli) -> anyhow::Result<()> {
     }
 
     if let Err(e) = dfa.check_ambiguity_best_effort() {
-        return handle_error(e, usage_file_path, &input, &command);
+        return handle_error(e, usage_file_path, &input, &command, interner);
     }
 
     let script_file = get_file_or_stdout(path)?;

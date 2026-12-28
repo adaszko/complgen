@@ -7,7 +7,7 @@ use std::{cmp::Ordering, collections::BTreeSet, hash::Hash, io::Write, rc::Rc};
 use roaring::{MultiOps, RoaringBitmap};
 use ustr::{Ustr, ustr};
 
-use crate::intern::Interner;
+use crate::intern::{Interner, StrId};
 use crate::regex::{Position, Regex, RegexId, RegexInput, RegexInternPool};
 use crate::{CommandId, Error, LiteralId, Result, StateId};
 
@@ -101,8 +101,8 @@ pub struct InpId(u32);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Inp {
     Literal {
-        literal: Ustr,
-        description: Option<Ustr>,
+        literal: StrId,
+        description: Option<StrId>,
         fallback_level: usize,
     },
     Subword {
@@ -110,11 +110,11 @@ pub enum Inp {
         fallback_level: usize,
     },
     Command {
-        cmd: Ustr,
+        cmd: StrId,
         fallback_level: usize,
     },
     Compadd {
-        cmd: Ustr,
+        cmd: StrId,
         fallback_level: usize,
     },
     Star,
@@ -123,7 +123,6 @@ pub enum Inp {
 impl Inp {
     pub(crate) fn from_input(
         input: &RegexInput,
-        interner: Rc<RefCell<Interner>>,
         subword_regexes: &RegexInternPool,
         subdfas: &mut DFAInternPool,
         subwords_cache: &mut HashMap<RegexId, DFAId>,
@@ -134,15 +133,11 @@ impl Inp {
                 description,
                 fallback_level,
                 span: _,
-            } => {
-                // Temporary Stage 4 shim until Inp uses StrId
-                let interner = interner.borrow();
-                Self::Literal {
-                    literal: ustr(interner.lookup(literal)),
-                    description: description.map(|d| ustr(interner.lookup(d))),
-                    fallback_level,
-                }
-            }
+            } => Self::Literal {
+                literal,
+                description,
+                fallback_level,
+            },
             RegexInput::Subword {
                 subword_regex_id,
                 fallback_level,
@@ -172,8 +167,6 @@ impl Inp {
                 zsh_compadd,
                 span: _,
             } => {
-                // Temporary Stage 4 shim until Inp uses StrId
-                let cmd = ustr(interner.borrow().lookup(cmd));
                 if zsh_compadd {
                     Self::Compadd {
                         cmd,
@@ -316,13 +309,7 @@ fn dfa_from_regex(
     let inputs = {
         let mut inputs = InpInternPool::default();
         for input in &regex.input_from_position {
-            let inp = Inp::from_input(
-                input,
-                Rc::clone(&regex.interner),
-                subword_regexes,
-                &mut subdfas,
-                &mut subwords_cache,
-            )?;
+            let inp = Inp::from_input(input, subword_regexes, &mut subdfas, &mut subwords_cache)?;
             inputs.intern(inp);
         }
         inputs
@@ -340,13 +327,8 @@ fn dfa_from_regex(
             let mut set_of_positions = RoaringBitmap::new();
             for pos in &combined_state {
                 if let Some(input) = regex.input_from_position.get(*pos as usize)
-                    && Inp::from_input(
-                        input,
-                        Rc::clone(&regex.interner),
-                        subword_regexes,
-                        &mut subdfas,
-                        &mut subwords_cache,
-                    )? == *inp
+                    && Inp::from_input(input, subword_regexes, &mut subdfas, &mut subwords_cache)?
+                        == *inp
                     && let Some(positions) = followpos.get(pos)
                 {
                     set_of_positions |= positions;
@@ -755,21 +737,31 @@ fn do_minimize(dfa: DFA) -> DFA {
     }
 }
 
-pub fn diagnostic_display_input<W: std::fmt::Write>(w: &mut W, input: &Inp) -> Result<()> {
+pub fn diagnostic_display_input<W: std::fmt::Write>(
+    w: &mut W,
+    input: &Inp,
+    interner: Rc<RefCell<Interner>>,
+) -> Result<()> {
+    let interner = interner.borrow();
     match input {
         Inp::Literal {
             literal,
             description: None,
             fallback_level,
-        } => write!(w, r#"{literal} ({fallback_level})"#)?,
+        } => write!(w, r#"{} ({fallback_level})"#, interner.lookup(*literal))?,
         Inp::Literal {
             literal,
             description: Some(descr),
             fallback_level,
-        } => write!(w, r#"{literal} {:?} ({fallback_level})"#, descr.as_str())?,
+        } => write!(
+            w,
+            r#"{} {:?} ({fallback_level})"#,
+            interner.lookup(*literal),
+            interner.lookup(*descr)
+        )?,
         Inp::Star => write!(w, r#"*"#)?,
-        Inp::Command { cmd, .. } => write!(w, r#"{{{{{{ {cmd} }}}}}}"#)?,
-        Inp::Compadd { cmd, .. } => write!(w, r#"{{{{{{ {cmd} }}}}}}compadd"#)?,
+        Inp::Command { cmd, .. } => write!(w, r#"{{{{{{ {} }}}}}}"#, interner.lookup(*cmd))?,
+        Inp::Compadd { cmd, .. } => write!(w, r#"{{{{{{ {} }}}}}}compadd"#, interner.lookup(*cmd))?,
         Inp::Subword { .. } => unreachable!(),
     }
     Ok(())
@@ -855,7 +847,7 @@ fn do_to_dot<W: Write>(
                 Inp::Literal { .. } | Inp::Star | Inp::Command { .. } | Inp::Compadd { .. } => {
                     let label = {
                         let mut buffer = String::new();
-                        diagnostic_display_input(&mut buffer, input)?;
+                        diagnostic_display_input(&mut buffer, input, Rc::clone(&dfa.interner))?;
                         buffer.replace('\"', "\\\"")
                     };
                     writeln!(
@@ -975,7 +967,7 @@ impl DFA {
             ));
         }
 
-        let mut conflicting_description_inputs: Vec<(Ustr, Option<Ustr>)> = self
+        let mut conflicting_description_inputs: Vec<(StrId, Option<StrId>)> = self
             .iter_transitions_from(state)
             .map(|(input_id, _)| self.get_input(input_id))
             .filter_map(|inp| match inp {
@@ -988,7 +980,12 @@ impl DFA {
             })
             .collect();
 
-        conflicting_description_inputs.sort_by_key(|(literal, _)| *literal);
+        {
+            let interner = self.interner.borrow();
+            conflicting_description_inputs.sort_by(|(left, _), (right, _)| {
+                interner.lookup(*left).cmp(interner.lookup(*right))
+            });
+        }
         conflicting_description_inputs
             .dedup_by_key(|(literal, description)| (*literal, *description));
 
@@ -1012,8 +1009,8 @@ impl DFA {
             return Err(Error::ConflictingDescriptions(
                 path.to_owned().into_boxed_slice(),
                 *left_literal,
-                left_description.unwrap_or(ustr("")),
-                right_description.unwrap_or(ustr("")),
+                left_description.unwrap_or(StrId::EMPTY),
+                right_description.unwrap_or(StrId::EMPTY),
             ));
         }
 
@@ -1056,8 +1053,8 @@ impl DFA {
 
     pub(crate) fn get_top_level_literals_decreasing_length(
         &self,
-    ) -> IndexSet<(Ustr, Option<Ustr>)> {
-        let mut result: IndexSet<(Ustr, Option<Ustr>)> = self
+    ) -> IndexSet<(StrId, Option<StrId>)> {
+        let mut result: IndexSet<(StrId, Option<StrId>)> = self
             .inputs
             .elems()
             .filter_map(|input| match input {
@@ -1071,9 +1068,14 @@ impl DFA {
                 Inp::Command { .. } | Inp::Compadd { .. } => None,
             })
             .collect();
-        result.sort_unstable_by(|(left, _), (right, _)| {
-            (left.len(), left).cmp(&(right.len(), right))
-        });
+        {
+            let interner = self.interner.borrow();
+            result.sort_unstable_by(|(left, _), (right, _)| {
+                let left = interner.lookup(*left);
+                let right = interner.lookup(*right);
+                (left.len(), left).cmp(&(right.len(), right))
+            });
+        }
         result.reverse();
         result
     }
@@ -1083,6 +1085,8 @@ impl DFA {
             Some(map) => map,
             None => return vec![],
         };
+        // Temporary Stage 5 shim until tables and backends use StrId
+        let interner = self.interner.borrow();
         let transitions: Vec<(Ustr, Ustr, StateId)> = map
             .iter()
             .filter_map(|(input_id, to)| {
@@ -1092,7 +1096,11 @@ impl DFA {
                         literal: input,
                         description,
                         ..
-                    } => Some((*input, description.unwrap_or(ustr("")), *to)),
+                    } => Some((
+                        ustr(interner.lookup(*input)),
+                        ustr(interner.lookup(description.unwrap_or(StrId::EMPTY))),
+                        *to,
+                    )),
                     Inp::Subword { .. } | Inp::Star | Inp::Command { .. } | Inp::Compadd { .. } => {
                         None
                     }
@@ -1107,12 +1115,14 @@ impl DFA {
             Some(map) => map,
             None => return vec![],
         };
+        // Temporary Stage 5 shim until tables and backends use StrId
+        let interner = self.interner.borrow();
         let transitions: Vec<(Ustr, StateId)> = map
             .iter()
             .filter_map(|(input_id, to)| {
                 let input = self.get_input(*input_id);
                 match input {
-                    Inp::Command { cmd, .. } => Some((*cmd, *to)),
+                    Inp::Command { cmd, .. } => Some((ustr(interner.lookup(*cmd)), *to)),
                     Inp::Compadd { .. } | Inp::Literal { .. } | Inp::Subword { .. } | Inp::Star => {
                         None
                     }
@@ -1127,12 +1137,14 @@ impl DFA {
             Some(map) => map,
             None => return vec![],
         };
+        // Temporary Stage 5 shim until tables and backends use StrId
+        let interner = self.interner.borrow();
         let transitions: Vec<(Ustr, StateId)> = map
             .iter()
             .filter_map(|(input_id, to)| {
                 let input = self.get_input(*input_id);
                 match input {
-                    Inp::Compadd { cmd, .. } => Some((*cmd, *to)),
+                    Inp::Compadd { cmd, .. } => Some((ustr(interner.lookup(*cmd)), *to)),
                     Inp::Command { .. } | Inp::Literal { .. } | Inp::Subword { .. } | Inp::Star => {
                         None
                     }
@@ -1181,6 +1193,8 @@ impl DFA {
     }
 
     pub(crate) fn get_commands(&self) -> IndexSet<Ustr> {
+        // Temporary Stage 5 shim until tables and backends use StrId
+        let interner = self.interner.borrow();
         let mut id_from_cmd: IndexSet<Ustr> = Default::default();
 
         for input in self.iter_inputs() {
@@ -1194,7 +1208,7 @@ impl DFA {
                     cmd,
                     fallback_level: _,
                 } => {
-                    id_from_cmd.insert(*cmd);
+                    id_from_cmd.insert(ustr(interner.lookup(*cmd)));
                 }
                 Inp::Subword {
                     subdfa: subdfaid, ..
@@ -1211,7 +1225,7 @@ impl DFA {
                                 cmd,
                                 fallback_level: _,
                             } => {
-                                id_from_cmd.insert(*cmd);
+                                id_from_cmd.insert(ustr(interner.lookup(*cmd)));
                             }
                         }
                     }
@@ -1300,14 +1314,17 @@ impl DFA {
     }
 
     pub(crate) fn get_all_literals(&self, array_start: usize) -> Vec<(LiteralId, Ustr, Ustr)> {
-        self.get_top_level_literals_decreasing_length()
+        let literals = self.get_top_level_literals_decreasing_length();
+        // Temporary Stage 5 shim until tables and backends use StrId
+        let interner = self.interner.borrow();
+        literals
             .into_iter()
             .enumerate()
             .map(|(id, (literal, description))| {
                 (
                     (id + array_start) as LiteralId,
-                    literal,
-                    description.unwrap_or(ustr("")),
+                    ustr(interner.lookup(literal)),
+                    ustr(interner.lookup(description.unwrap_or(StrId::EMPTY))),
                 )
             })
             .collect()
@@ -1394,6 +1411,9 @@ impl DFA {
         let mut completion_literals: Vec<BTreeMap<StateId, RoaringBitmap>> =
             vec![Default::default(); max_fallback_level + 1];
 
+        // Temporary Stage 5 shim until tables and backends use StrId
+        let interner = self.interner.borrow();
+
         for (from, input_id, _) in self.iter_transitions() {
             match self.get_input(input_id).clone() {
                 Inp::Literal {
@@ -1402,7 +1422,10 @@ impl DFA {
                     fallback_level,
                 } => {
                     let literal_id = *id_from_literal_description
-                        .get(&(literal, description.unwrap_or("".into())))
+                        .get(&(
+                            ustr(interner.lookup(literal)),
+                            ustr(interner.lookup(description.unwrap_or(StrId::EMPTY))),
+                        ))
                         .unwrap();
                     completion_literals[fallback_level]
                         .entry(from)
@@ -1449,13 +1472,18 @@ impl DFA {
         let mut completion_commands: Vec<BTreeMap<StateId, RoaringBitmap>> =
             vec![Default::default(); max_fallback_level + 1];
 
+        // Temporary Stage 5 shim until tables and backends use StrId
+        let interner = self.interner.borrow();
+
         for (from, input_id, _) in self.iter_transitions() {
             match self.get_input(input_id).clone() {
                 Inp::Command {
                     cmd,
                     fallback_level,
                 } => {
-                    let command_id = id_from_cmd.get_index_of(&cmd).unwrap();
+                    let command_id = id_from_cmd
+                        .get_index_of(&ustr(interner.lookup(cmd)))
+                        .unwrap();
                     completion_commands[fallback_level]
                         .entry(from)
                         .or_default()
@@ -1475,13 +1503,18 @@ impl DFA {
         let mut completion_compadds: Vec<BTreeMap<StateId, Vec<usize>>> =
             vec![Default::default(); max_fallback_level + 1];
 
+        // Temporary Stage 5 shim until tables and backends use StrId
+        let interner = self.interner.borrow();
+
         for (from, input_id, _) in self.iter_transitions() {
             match self.get_input(input_id).clone() {
                 Inp::Compadd {
                     cmd,
                     fallback_level,
                 } => {
-                    let command_id = id_from_cmd.get_index_of(&cmd).unwrap();
+                    let command_id = id_from_cmd
+                        .get_index_of(&ustr(interner.lookup(cmd)))
+                        .unwrap();
                     completion_compadds[fallback_level]
                         .entry(from)
                         .or_default()
@@ -1528,9 +1561,9 @@ mod tests {
     use proptest::prelude::*;
 
     impl Inp {
-        fn literal(s: &str) -> Self {
+        fn literal(s: &str, interner: Rc<RefCell<Interner>>) -> Self {
             Inp::Literal {
-                literal: ustr(s),
+                literal: interner.borrow_mut().intern(s),
                 description: None,
                 fallback_level: 0,
             }
@@ -1547,12 +1580,13 @@ mod tests {
         }
 
         fn accepts_str(&self, mut input: &str) -> bool {
+            let interner = self.interner.borrow();
             let mut current_state = self.starting_state;
             'outer: while !input.is_empty() {
                 for (transition_input_id, to) in self.iter_transitions_from(current_state) {
                     let transition_input = self.get_input(transition_input_id);
                     if let Inp::Literal { literal, .. } = transition_input {
-                        let s = literal.as_str();
+                        let s = interner.lookup(*literal);
                         if input.starts_with(s) {
                             input = &input[s.len()..];
                             current_state = to;
@@ -1575,6 +1609,7 @@ mod tests {
         }
 
         fn accepts(&self, inputs: &[&str]) -> std::result::Result<bool, TestCaseError> {
+            let interner = self.interner.borrow();
             let mut input_index = 0;
             let mut current_state = self.starting_state;
             'outer: loop {
@@ -1585,7 +1620,7 @@ mod tests {
                 for (transition_input_id, to) in self.iter_transitions_from(current_state) {
                     let transition_input = self.get_input(transition_input_id);
                     if let Inp::Literal { literal, .. } = transition_input {
-                        if inputs[input_index] == literal.as_str() {
+                        if inputs[input_index] == interner.lookup(*literal) {
                             input_index += 1;
                             current_state = to;
                             continue 'outer;
@@ -1642,7 +1677,7 @@ mod tests {
         let regex = Regex::from_expr(expr, &arena, interner, &mut subword_regexes).unwrap();
         assert!(regex.check_ambiguities(&subword_regexes).is_ok());
         let dfa = DFA::from_regex(regex, &subword_regexes).unwrap();
-        let foo = Inp::literal("foo");
+        let foo = Inp::literal("foo", Rc::clone(&dfa.interner));
         let foo_id = dfa.inputs.find(&foo).unwrap();
         assert_eq!(dfa.transitions.len(), 2);
         let tos: IndexMap<InpId, StateId> = IndexMap::from_iter([(foo_id, 2)]);
@@ -1889,10 +1924,11 @@ mod tests {
 
     #[test]
     fn engineering_a_compiler_book_dfa_minimization_example() {
+        let interner = Rc::new(RefCell::new(Interner::default()));
         let mut inputs: InpInternPool = Default::default();
-        let f_id = inputs.intern(Inp::literal("f"));
-        let e_id = inputs.intern(Inp::literal("e"));
-        let i_id = inputs.intern(Inp::literal("i"));
+        let f_id = inputs.intern(Inp::literal("f", Rc::clone(&interner)));
+        let e_id = inputs.intern(Inp::literal("e", Rc::clone(&interner)));
+        let i_id = inputs.intern(Inp::literal("i", Rc::clone(&interner)));
         let dfa = {
             let starting_state = 0;
             let mut transitions: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
@@ -1908,7 +1944,7 @@ mod tests {
                 accepting_states,
                 inputs,
                 subdfas: DFAInternPool::default(),
-                interner: Rc::new(RefCell::new(Interner::default())),
+                interner,
             }
         };
         let minimized = dfa.minimize();

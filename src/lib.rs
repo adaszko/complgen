@@ -1,6 +1,6 @@
+use crate::intern::StrId;
 use parse::HumanSpan;
 use std::string::FromUtf8Error;
-use ustr::Ustr;
 
 use crate::dfa::Inp;
 
@@ -45,7 +45,7 @@ pub enum Error {
     UnboundedMatchable(HumanSpan, HumanSpan),
 
     #[error("Clashing variants")]
-    ConflictingDescriptions(Box<[Inp]>, Ustr, Ustr, Ustr),
+    ConflictingDescriptions(Box<[Inp]>, StrId, StrId, StrId),
 
     #[error("Two adjacent terminals in a subword expression")]
     SubwordSpaces(HumanSpan, HumanSpan, Box<[HumanSpan]>),
