@@ -1,14 +1,16 @@
+use std::cell::RefCell;
 use std::io::Write;
+use std::rc::Rc;
 
 use crate::LiteralId;
 use crate::Result;
 use crate::dfa::DFA;
+use crate::intern::{Interner, StrId};
 use crate::signature;
 use crate::tables::CompletionTransitions;
 use crate::tables::{LookupTables, MatchTransitions, get_lookup_tables};
 use hashbrown::HashMap;
 use itertools::Itertools;
-use ustr::Ustr;
 
 // PowerShell array indexes start at 0 (like Bash).
 // PowerShell uses dynamic scoping.
@@ -193,18 +195,26 @@ fn write_subword_fn<W: Write>(
 
 fn write_literals<W: Write>(
     buffer: &mut W,
-    all_literals: &[(LiteralId, Ustr, Ustr)],
+    all_literals: &[(LiteralId, StrId, StrId)],
+    interner: Rc<RefCell<Interner>>,
 ) -> Result<()> {
+    let interner = interner.borrow();
     let literals = all_literals
         .iter()
-        .map(|(_, literal, _)| make_string_constant(literal))
+        .map(|(_, literal, _)| make_string_constant(interner.lookup(*literal)))
         .join(", ");
     writeln!(buffer, r#"    $literals = @({literals})"#)?;
 
     let descriptions = all_literals
         .iter()
-        .filter(|(_, _, desc)| !desc.is_empty())
-        .map(|(id, _, desc)| format!("        {} = {};", id, make_string_constant(desc)))
+        .filter(|(_, _, desc)| *desc != StrId::EMPTY)
+        .map(|(id, _, desc)| {
+            format!(
+                "        {} = {};",
+                id,
+                make_string_constant(interner.lookup(*desc))
+            )
+        })
         .join("\n");
     if descriptions.is_empty() {
         writeln!(buffer, r#"    $descriptions = @{{}}"#)?;
@@ -310,9 +320,10 @@ fn write_subword_wrapper_fn<W: Write>(
     command: &str,
     id: usize,
     lookups: &LookupTables,
+    interner: Rc<RefCell<Interner>>,
 ) -> Result<()> {
     writeln!(buffer, r#"function _{command}_subword_{id} {{"#)?;
-    write_literals(buffer, &lookups.all_literals)?;
+    write_literals(buffer, &lookups.all_literals, interner)?;
     write_matching_tables(buffer, &lookups.match_transitions)?;
     write_completion_tables(buffer, &lookups.completion_transitions)?;
     writeln!(buffer, r#"    _{command}_subword $args[0] $args[1]"#,)?;
@@ -340,9 +351,10 @@ fn write_subword_shape_wrapper_fn<W: Write>(
     id: usize,
     shape_id: usize,
     lookups: &LookupTables,
+    interner: Rc<RefCell<Interner>>,
 ) -> Result<()> {
     writeln!(buffer, r#"function _{command}_subword_{id} {{"#)?;
-    write_literals(buffer, &lookups.all_literals)?;
+    write_literals(buffer, &lookups.all_literals, interner)?;
     writeln!(
         buffer,
         r#"    _{command}_subword_shape_{shape_id} $args[0] $args[1]"#
@@ -371,21 +383,24 @@ $ErrorActionPreference = "Stop"
     )?;
 
     let id_from_cmd = dfa.get_commands();
-    for cmd in &id_from_cmd {
-        let id = id_from_cmd.get_index_of(cmd).unwrap();
-        let cmd = cmd.trim();
-        let cmd = if cmd.is_empty() {
-            "# empty command"
-        } else {
-            cmd
-        };
-        writeln!(
-            buffer,
-            r#"function _{command}_cmd_{id} {{
+    {
+        let interner = dfa.interner.borrow();
+        for cmd in &id_from_cmd {
+            let id = id_from_cmd.get_index_of(cmd).unwrap();
+            let cmd = interner.lookup(*cmd).trim();
+            let cmd = if cmd.is_empty() {
+                "# empty command"
+            } else {
+                cmd
+            };
+            writeln!(
+                buffer,
+                r#"function _{command}_cmd_{id} {{
     {cmd}
 }}
 "#
-        )?;
+            )?;
+        }
     }
 
     let id_from_dfa = dfa.get_subwords(ARRAY_START as usize);
@@ -431,13 +446,20 @@ $ErrorActionPreference = "Stop"
                 writeln!(buffer)?;
                 for (id, _) in chunk {
                     let tables = tables_from_id.get(id).unwrap();
-                    write_subword_shape_wrapper_fn(buffer, command, *id, shape_id, tables)?;
+                    write_subword_shape_wrapper_fn(
+                        buffer,
+                        command,
+                        *id,
+                        shape_id,
+                        tables,
+                        Rc::clone(&dfa.interner),
+                    )?;
                     writeln!(buffer)?;
                 }
             } else {
                 let [(id, _)] = chunk else { unreachable!() };
                 let tables = tables_from_id.get(id).unwrap();
-                write_subword_wrapper_fn(buffer, command, *id, tables)?;
+                write_subword_wrapper_fn(buffer, command, *id, tables, Rc::clone(&dfa.interner))?;
                 writeln!(buffer)?;
             }
         }
@@ -476,7 +498,7 @@ $ErrorActionPreference = "Stop"
         false,
         needs_top_level_star_code,
     );
-    write_literals(buffer, &lookups.all_literals)?;
+    write_literals(buffer, &lookups.all_literals, Rc::clone(&dfa.interner))?;
     write_matching_tables(buffer, &lookups.match_transitions)?;
 
     if needs_subwords_code {

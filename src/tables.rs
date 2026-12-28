@@ -1,10 +1,10 @@
 use std::hash::Hasher;
 use std::{collections::BTreeMap, hash::DefaultHasher};
 
+use crate::intern::StrId;
 use hashbrown::HashMap;
 use indexmap::IndexSet;
 use roaring::RoaringBitmap;
-use ustr::Ustr;
 
 use crate::dfa::DFA;
 use crate::{CommandId, LiteralId, StateId};
@@ -24,7 +24,7 @@ pub(crate) struct CompletionTransitions {
 }
 
 pub(crate) struct LookupTables {
-    pub(crate) all_literals: Vec<(LiteralId, Ustr, Ustr)>,
+    pub(crate) all_literals: Vec<(LiteralId, StrId, StrId)>,
     pub(crate) match_transitions: MatchTransitions,
     pub(crate) completion_transitions: CompletionTransitions,
 }
@@ -190,8 +190,8 @@ impl LookupTables {
 
 pub(crate) fn get_match_transitions(
     dfa: &DFA,
-    id_from_literal_description: &HashMap<(Ustr, Ustr), LiteralId>,
-    id_from_cmd: &IndexSet<Ustr>,
+    id_from_literal_description: &HashMap<(StrId, StrId), LiteralId>,
+    id_from_cmd: &IndexSet<StrId>,
     needs_commands_code: bool,
     needs_compadds_code: bool,
     needs_star_code: bool,
@@ -231,10 +231,10 @@ pub(crate) fn get_match_transitions(
 
 pub(crate) fn get_completion_transitions(
     dfa: &DFA,
-    id_from_cmd: &IndexSet<Ustr>,
+    id_from_cmd: &IndexSet<StrId>,
     needs_commands_code: bool,
     needs_compadds_code: bool,
-    id_from_literal_description: &HashMap<(Ustr, Ustr), LiteralId>,
+    id_from_literal_description: &HashMap<(StrId, StrId), LiteralId>,
     max_fallback_level: usize,
 ) -> CompletionTransitions {
     let literal_completions =
@@ -264,7 +264,7 @@ pub(crate) fn get_completion_transitions(
 
 pub(crate) fn get_lookup_tables(
     dfa: &DFA,
-    id_from_cmd: &IndexSet<Ustr>,
+    id_from_cmd: &IndexSet<StrId>,
     array_start: usize,
     needs_commands_code: bool,
     needs_compadds_code: bool,
@@ -272,7 +272,7 @@ pub(crate) fn get_lookup_tables(
 ) -> LookupTables {
     let all_literals = dfa.get_all_literals(array_start);
 
-    let id_from_literal_description: HashMap<(Ustr, Ustr), LiteralId> = all_literals
+    let id_from_literal_description: HashMap<(StrId, StrId), LiteralId> = all_literals
         .iter()
         .map(|(id, input, description)| ((*input, *description), *id))
         .collect();

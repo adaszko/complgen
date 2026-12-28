@@ -1,16 +1,18 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::rc::Rc;
 
 use crate::LiteralId;
 use crate::Result;
 use crate::dfa::DFA;
+use crate::intern::{Interner, StrId};
 use crate::signature;
 use crate::tables::CompletionTransitions;
 use crate::tables::{LookupTables, MatchTransitions, get_lookup_tables};
 use hashbrown::HashMap;
 use indexmap::IndexSet;
 use itertools::Itertools;
-use ustr::Ustr;
 
 // Array indexes in ZSH start from 1 (!)
 // `for i in {{1..$#array}}; do ...; done` loops do not behave well if array is empty!  Prefer i++ loops instead.
@@ -448,30 +450,32 @@ fn write_match_transitions<W: Write>(
 
 fn write_literals<W: Write>(
     buffer: &mut W,
-    all_literals: &[(LiteralId, Ustr, Ustr)],
+    all_literals: &[(LiteralId, StrId, StrId)],
     prefix: &str,
+    interner: Rc<RefCell<Interner>>,
 ) -> Result<()> {
+    let interner = interner.borrow();
     let literals = all_literals
         .iter()
-        .map(|(_, literal, _)| make_string_constant(literal))
+        .map(|(_, literal, _)| make_string_constant(interner.lookup(*literal)))
         .join(" ");
     writeln!(buffer, r#"    declare -a {prefix}literals=({literals})"#)?;
 
-    let descriptions: IndexSet<Ustr> = all_literals
+    let descriptions: IndexSet<StrId> = all_literals
         .iter()
         .map(|(_, _, descr)| *descr)
-        .filter(|d| !d.is_empty())
+        .filter(|d| *d != StrId::EMPTY)
         .collect();
     writeln!(buffer, r#"    declare -A {prefix}descriptions=()"#)?;
     for descr in &descriptions {
-        if descr.is_empty() {
+        if *descr == StrId::EMPTY {
             continue;
         }
         let id = descriptions.get_index_of(descr).unwrap();
         writeln!(
             buffer,
             r#"    {prefix}descriptions[{id}]={}"#,
-            make_string_constant(descr)
+            make_string_constant(interner.lookup(*descr))
         )?;
     }
 
@@ -569,9 +573,10 @@ fn write_subword_wrapper_fn<W: Write>(
     command: &str,
     id: usize,
     lookups: &LookupTables,
+    interner: Rc<RefCell<Interner>>,
 ) -> Result<()> {
     writeln!(buffer, r#"_{command}_subword_{id} () {{"#)?;
-    write_literals(buffer, &lookups.all_literals, "subword_")?;
+    write_literals(buffer, &lookups.all_literals, "subword_", interner)?;
     write_match_transitions(buffer, &lookups.match_transitions, "subword_")?;
     write_completion_tables(buffer, &lookups.completion_transitions, "subword_")?;
     writeln!(buffer, r#"    _{command}_subword "$@""#)?;
@@ -599,9 +604,10 @@ fn write_subword_shape_wrapper_fn<W: Write>(
     id: usize,
     shape_id: usize,
     lookups: &LookupTables,
+    interner: Rc<RefCell<Interner>>,
 ) -> Result<()> {
     writeln!(buffer, r#"_{command}_subword_{id} () {{"#)?;
-    write_literals(buffer, &lookups.all_literals, "subword_")?;
+    write_literals(buffer, &lookups.all_literals, "subword_", interner)?;
     writeln!(buffer, r#"    _{command}_subword_shape_{shape_id} "$@""#)?;
     writeln!(buffer, r#"}}"#)?;
     Ok(())
@@ -626,16 +632,20 @@ pub fn write_completion_script<W: Write>(buffer: &mut W, command: &str, dfa: &DF
     writeln!(buffer)?;
 
     let id_from_cmd = dfa.get_commands();
-    for cmd in &id_from_cmd {
-        let id = id_from_cmd.get_index_of(cmd).unwrap();
-        write!(
-            buffer,
-            r#"_{command}_cmd_{id} () {{
+    {
+        let interner = dfa.interner.borrow();
+        for cmd in &id_from_cmd {
+            let id = id_from_cmd.get_index_of(cmd).unwrap();
+            let cmd = interner.lookup(*cmd);
+            write!(
+                buffer,
+                r#"_{command}_cmd_{id} () {{
     {cmd}
 }}
 
 "#
-        )?;
+            )?;
+        }
     }
 
     let id_from_dfa = dfa.get_subwords(ARRAY_START as usize);
@@ -683,13 +693,20 @@ pub fn write_completion_script<W: Write>(buffer: &mut W, command: &str, dfa: &DF
                 writeln!(buffer)?;
                 for (id, _) in chunk {
                     let tables = tables_from_id.get(id).unwrap();
-                    write_subword_shape_wrapper_fn(buffer, command, *id, shape_id, tables)?;
+                    write_subword_shape_wrapper_fn(
+                        buffer,
+                        command,
+                        *id,
+                        shape_id,
+                        tables,
+                        Rc::clone(&dfa.interner),
+                    )?;
                     writeln!(buffer)?;
                 }
             } else {
                 let [(id, _)] = chunk else { unreachable!() };
                 let tables = tables_from_id.get(id).unwrap();
-                write_subword_wrapper_fn(buffer, command, *id, tables)?;
+                write_subword_wrapper_fn(buffer, command, *id, tables, Rc::clone(&dfa.interner))?;
                 writeln!(buffer)?;
             }
         }
@@ -719,7 +736,7 @@ pub fn write_completion_script<W: Write>(buffer: &mut W, command: &str, dfa: &DF
         needs_top_level_compadds_code,
         needs_top_level_star_code,
     );
-    write_literals(buffer, &lookups.all_literals, "")?;
+    write_literals(buffer, &lookups.all_literals, "", Rc::clone(&dfa.interner))?;
     write_match_transitions(buffer, &lookups.match_transitions, "")?;
 
     if needs_subwords_code {

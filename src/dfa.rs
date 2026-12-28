@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::{cmp::Ordering, collections::BTreeSet, hash::Hash, io::Write, rc::Rc};
 
 use roaring::{MultiOps, RoaringBitmap};
-use ustr::{Ustr, ustr};
 
 use crate::intern::{Interner, StrId};
 use crate::regex::{Position, Regex, RegexId, RegexInput, RegexInternPool};
@@ -1080,14 +1079,15 @@ impl DFA {
         result
     }
 
-    pub(crate) fn get_literal_transitions_from(&self, from: StateId) -> Vec<(Ustr, Ustr, StateId)> {
+    pub(crate) fn get_literal_transitions_from(
+        &self,
+        from: StateId,
+    ) -> Vec<(StrId, StrId, StateId)> {
         let map = match self.transitions.get(&from) {
             Some(map) => map,
             None => return vec![],
         };
-        // Temporary Stage 5 shim until tables and backends use StrId
-        let interner = self.interner.borrow();
-        let transitions: Vec<(Ustr, Ustr, StateId)> = map
+        let transitions: Vec<(StrId, StrId, StateId)> = map
             .iter()
             .filter_map(|(input_id, to)| {
                 let input = self.get_input(*input_id);
@@ -1096,11 +1096,7 @@ impl DFA {
                         literal: input,
                         description,
                         ..
-                    } => Some((
-                        ustr(interner.lookup(*input)),
-                        ustr(interner.lookup(description.unwrap_or(StrId::EMPTY))),
-                        *to,
-                    )),
+                    } => Some((*input, description.unwrap_or(StrId::EMPTY), *to)),
                     Inp::Subword { .. } | Inp::Star | Inp::Command { .. } | Inp::Compadd { .. } => {
                         None
                     }
@@ -1110,19 +1106,17 @@ impl DFA {
         transitions
     }
 
-    pub(crate) fn get_command_transitions_from(&self, from: StateId) -> Vec<(Ustr, StateId)> {
+    pub(crate) fn get_command_transitions_from(&self, from: StateId) -> Vec<(StrId, StateId)> {
         let map = match self.transitions.get(&from) {
             Some(map) => map,
             None => return vec![],
         };
-        // Temporary Stage 5 shim until tables and backends use StrId
-        let interner = self.interner.borrow();
-        let transitions: Vec<(Ustr, StateId)> = map
+        let transitions: Vec<(StrId, StateId)> = map
             .iter()
             .filter_map(|(input_id, to)| {
                 let input = self.get_input(*input_id);
                 match input {
-                    Inp::Command { cmd, .. } => Some((ustr(interner.lookup(*cmd)), *to)),
+                    Inp::Command { cmd, .. } => Some((*cmd, *to)),
                     Inp::Compadd { .. } | Inp::Literal { .. } | Inp::Subword { .. } | Inp::Star => {
                         None
                     }
@@ -1132,19 +1126,17 @@ impl DFA {
         transitions
     }
 
-    pub(crate) fn get_compadd_transitions_from(&self, from: StateId) -> Vec<(Ustr, StateId)> {
+    pub(crate) fn get_compadd_transitions_from(&self, from: StateId) -> Vec<(StrId, StateId)> {
         let map = match self.transitions.get(&from) {
             Some(map) => map,
             None => return vec![],
         };
-        // Temporary Stage 5 shim until tables and backends use StrId
-        let interner = self.interner.borrow();
-        let transitions: Vec<(Ustr, StateId)> = map
+        let transitions: Vec<(StrId, StateId)> = map
             .iter()
             .filter_map(|(input_id, to)| {
                 let input = self.get_input(*input_id);
                 match input {
-                    Inp::Compadd { cmd, .. } => Some((ustr(interner.lookup(*cmd)), *to)),
+                    Inp::Compadd { cmd, .. } => Some((*cmd, *to)),
                     Inp::Command { .. } | Inp::Literal { .. } | Inp::Subword { .. } | Inp::Star => {
                         None
                     }
@@ -1192,10 +1184,8 @@ impl DFA {
             })
     }
 
-    pub(crate) fn get_commands(&self) -> IndexSet<Ustr> {
-        // Temporary Stage 5 shim until tables and backends use StrId
-        let interner = self.interner.borrow();
-        let mut id_from_cmd: IndexSet<Ustr> = Default::default();
+    pub(crate) fn get_commands(&self) -> IndexSet<StrId> {
+        let mut id_from_cmd: IndexSet<StrId> = Default::default();
 
         for input in self.iter_inputs() {
             match input {
@@ -1208,7 +1198,7 @@ impl DFA {
                     cmd,
                     fallback_level: _,
                 } => {
-                    id_from_cmd.insert(ustr(interner.lookup(*cmd)));
+                    id_from_cmd.insert(*cmd);
                 }
                 Inp::Subword {
                     subdfa: subdfaid, ..
@@ -1225,7 +1215,7 @@ impl DFA {
                                 cmd,
                                 fallback_level: _,
                             } => {
-                                id_from_cmd.insert(ustr(interner.lookup(*cmd)));
+                                id_from_cmd.insert(*cmd);
                             }
                         }
                     }
@@ -1313,18 +1303,15 @@ impl DFA {
             .any(|subdfa| subdfa.needs_top_level_star_code())
     }
 
-    pub(crate) fn get_all_literals(&self, array_start: usize) -> Vec<(LiteralId, Ustr, Ustr)> {
-        let literals = self.get_top_level_literals_decreasing_length();
-        // Temporary Stage 5 shim until tables and backends use StrId
-        let interner = self.interner.borrow();
-        literals
+    pub(crate) fn get_all_literals(&self, array_start: usize) -> Vec<(LiteralId, StrId, StrId)> {
+        self.get_top_level_literals_decreasing_length()
             .into_iter()
             .enumerate()
             .map(|(id, (literal, description))| {
                 (
                     (id + array_start) as LiteralId,
-                    ustr(interner.lookup(literal)),
-                    ustr(interner.lookup(description.unwrap_or(StrId::EMPTY))),
+                    literal,
+                    description.unwrap_or(StrId::EMPTY),
                 )
             })
             .collect()
@@ -1333,7 +1320,7 @@ impl DFA {
     pub(crate) fn get_literal_transitions(
         &self,
         all_states: &RoaringBitmap,
-        id_from_literal_description: &HashMap<(Ustr, Ustr), LiteralId>,
+        id_from_literal_description: &HashMap<(StrId, StrId), LiteralId>,
     ) -> BTreeMap<StateId, BTreeMap<LiteralId, StateId>> {
         let mut literal_transitions: BTreeMap<StateId, BTreeMap<LiteralId, StateId>> =
             Default::default();
@@ -1362,7 +1349,7 @@ impl DFA {
     pub(crate) fn get_command_transitions(
         &self,
         all_states: &RoaringBitmap,
-        id_from_cmd: &IndexSet<Ustr>,
+        id_from_cmd: &IndexSet<StrId>,
     ) -> BTreeMap<StateId, BTreeMap<CommandId, StateId>> {
         let mut command_transitions: BTreeMap<StateId, BTreeMap<CommandId, StateId>> =
             Default::default();
@@ -1384,7 +1371,7 @@ impl DFA {
     pub(crate) fn get_compadd_transitions(
         &self,
         all_states: &RoaringBitmap,
-        id_from_cmd: &IndexSet<Ustr>,
+        id_from_cmd: &IndexSet<StrId>,
     ) -> BTreeMap<StateId, BTreeMap<CommandId, StateId>> {
         let mut compadd_transitions: BTreeMap<StateId, BTreeMap<CommandId, StateId>> =
             Default::default();
@@ -1405,14 +1392,11 @@ impl DFA {
 
     pub(crate) fn get_literal_completions(
         &self,
-        id_from_literal_description: &HashMap<(Ustr, Ustr), LiteralId>,
+        id_from_literal_description: &HashMap<(StrId, StrId), LiteralId>,
         max_fallback_level: usize,
     ) -> Vec<BTreeMap<StateId, RoaringBitmap>> {
         let mut completion_literals: Vec<BTreeMap<StateId, RoaringBitmap>> =
             vec![Default::default(); max_fallback_level + 1];
-
-        // Temporary Stage 5 shim until tables and backends use StrId
-        let interner = self.interner.borrow();
 
         for (from, input_id, _) in self.iter_transitions() {
             match self.get_input(input_id).clone() {
@@ -1422,10 +1406,7 @@ impl DFA {
                     fallback_level,
                 } => {
                     let literal_id = *id_from_literal_description
-                        .get(&(
-                            ustr(interner.lookup(literal)),
-                            ustr(interner.lookup(description.unwrap_or(StrId::EMPTY))),
-                        ))
+                        .get(&(literal, description.unwrap_or(StrId::EMPTY)))
                         .unwrap();
                     completion_literals[fallback_level]
                         .entry(from)
@@ -1466,14 +1447,11 @@ impl DFA {
 
     pub(crate) fn get_command_completions(
         &self,
-        id_from_cmd: &IndexSet<Ustr>,
+        id_from_cmd: &IndexSet<StrId>,
         max_fallback_level: usize,
     ) -> Vec<BTreeMap<StateId, RoaringBitmap>> {
         let mut completion_commands: Vec<BTreeMap<StateId, RoaringBitmap>> =
             vec![Default::default(); max_fallback_level + 1];
-
-        // Temporary Stage 5 shim until tables and backends use StrId
-        let interner = self.interner.borrow();
 
         for (from, input_id, _) in self.iter_transitions() {
             match self.get_input(input_id).clone() {
@@ -1481,9 +1459,7 @@ impl DFA {
                     cmd,
                     fallback_level,
                 } => {
-                    let command_id = id_from_cmd
-                        .get_index_of(&ustr(interner.lookup(cmd)))
-                        .unwrap();
+                    let command_id = id_from_cmd.get_index_of(&cmd).unwrap();
                     completion_commands[fallback_level]
                         .entry(from)
                         .or_default()
@@ -1497,14 +1473,11 @@ impl DFA {
 
     pub(crate) fn get_completion_compadds(
         &self,
-        id_from_cmd: &IndexSet<Ustr>,
+        id_from_cmd: &IndexSet<StrId>,
         max_fallback_level: usize,
     ) -> Vec<BTreeMap<StateId, Vec<usize>>> {
         let mut completion_compadds: Vec<BTreeMap<StateId, Vec<usize>>> =
             vec![Default::default(); max_fallback_level + 1];
-
-        // Temporary Stage 5 shim until tables and backends use StrId
-        let interner = self.interner.borrow();
 
         for (from, input_id, _) in self.iter_transitions() {
             match self.get_input(input_id).clone() {
@@ -1512,9 +1485,7 @@ impl DFA {
                     cmd,
                     fallback_level,
                 } => {
-                    let command_id = id_from_cmd
-                        .get_index_of(&ustr(interner.lookup(cmd)))
-                        .unwrap();
+                    let command_id = id_from_cmd.get_index_of(&cmd).unwrap();
                     completion_compadds[fallback_level]
                         .entry(from)
                         .or_default()
@@ -1971,6 +1942,9 @@ foo DUPLICATED_TERM;
         // There should be only one tansition on input Term("DUPLICATED_TERM")
         let transitions = dfa.get_literal_transitions_from(dfa.starting_state);
         assert_eq!(transitions.len(), 1);
-        assert_eq!(transitions[0].0, "DUPLICATED_TERM");
+        assert_eq!(
+            dfa.interner.borrow().lookup(transitions[0].0),
+            "DUPLICATED_TERM"
+        );
     }
 }
