@@ -17,7 +17,6 @@ use nom_locate::LocatedSpan;
 
 use crate::intern::{Interner, StrId, StrIdMap, StrIdSet};
 use crate::{Error, Result};
-use ustr::{Ustr, ustr};
 
 #[derive(Clone)]
 pub struct Grammar {
@@ -86,7 +85,7 @@ impl Grammar {
         let mut specializations: StrIdMap<UserSpec> = Default::default();
         let mut fallbacks: StrIdMap<(StrId, HumanSpan)> = Default::default();
         let mut specialized_nonterminals: StrIdSet = Default::default();
-        let mut interner = self.interner.borrow_mut();
+        let interner = self.interner.borrow();
         for defn in self.iter_nonterm_defns() {
             let NontermDefn {
                 shell: Some((shell_name, shell_span)),
@@ -97,7 +96,7 @@ impl Grammar {
             };
             let rhs = &self.arena[defn.rhs_expr_id];
             let command = match rhs {
-                Expr::Command { cmd, .. } => cmd,
+                Expr::Command { cmd, .. } => *cmd,
                 _ => {
                     return Err(Error::NonCommandSpecialization(*rhs.get_span()));
                 }
@@ -108,8 +107,7 @@ impl Grammar {
             if let Some(UserSpec { span, .. }) = specializations.get(&defn.lhs_name) {
                 return Err(Error::DuplicateNonterminalDefinition(*span, defn.lhs_span));
             }
-            // Temporary Stage 2 shim until Expr::Command uses StrId
-            let cmd = interner.intern(command.as_str());
+            let cmd = command;
             match target_shell {
                 Shell::Bash => {
                     specializations.entry(defn.lhs_name).insert(UserSpec {
@@ -157,9 +155,7 @@ impl Grammar {
             if let Some((_, span)) = fallbacks.get(&defn.lhs_name) {
                 return Err(Error::DuplicateNonterminalDefinition(*span, defn.lhs_span));
             }
-            // Temporary Stage 2 shim until Expr::Command uses StrId
-            let cmd = interner.intern(cmd.as_str());
-            fallbacks.insert(defn.lhs_name, (cmd, defn.lhs_span));
+            fallbacks.insert(defn.lhs_name, (*cmd, defn.lhs_span));
         }
 
         Ok((specializations, fallbacks))
@@ -201,22 +197,22 @@ pub(crate) fn alloc(arena: &mut Vec<Expr>, elem: Expr) -> ExprId {
 pub enum Expr {
     // `--help`
     Terminal {
-        term: Ustr,
-        descr: Option<Ustr>,
+        term: StrId,
+        descr: Option<StrId>,
         fallback: usize,
         span: HumanSpan,
     },
 
     // `<PATH>`, `<DIRECTORY>`, etc.
     NontermRef {
-        nonterm: Ustr,
+        nonterm: StrId,
         fallback: usize,
         span: HumanSpan,
     },
 
     // `{{{ ls }}}`
     Command {
-        cmd: Ustr,
+        cmd: StrId,
         zsh_compadd: bool,
         fallback: usize,
         span: HumanSpan,
@@ -251,7 +247,7 @@ pub enum Expr {
     // to `b` (i.e. the first literal)
     DistributiveDescription {
         child: ExprId,
-        descr: Ustr,
+        descr: StrId,
         span: HumanSpan,
     },
 
@@ -330,8 +326,7 @@ impl std::fmt::Debug for Expr {
                 fallback,
                 ..
             } => f.write_fmt(format_args!(
-                r#"Terminal {{ term: ustr("{term}"), descr: Some(ustr("{}"))), fallback: {fallback}, span: None }}"#,
-                descr
+                r#"Terminal {{ term: {term:?}, descr: Some({descr:?}), fallback: {fallback}, span: None }}"#
             )),
             Expr::Terminal {
                 term,
@@ -339,14 +334,14 @@ impl std::fmt::Debug for Expr {
                 fallback,
                 ..
             } => f.write_fmt(format_args!(
-                r#"Terminal {{ term: ustr("{term}"), descr: None, fallback: {fallback}, span: None }}"#
+                r#"Terminal {{ term: {term:?}, descr: None, fallback: {fallback}, span: None }}"#
             )),
             Expr::NontermRef {
                 nonterm,
                 fallback,
                 ..
             } => f.write_fmt(format_args!(
-                r#"NontermRef {{ nonterm: ustr("{nonterm}"), fallback: {fallback}, span: None }}"#
+                r#"NontermRef {{ nonterm: {nonterm:?}, fallback: {fallback}, span: None }}"#
             )),
             Self::Command {
                 cmd,
@@ -354,7 +349,7 @@ impl std::fmt::Debug for Expr {
                 fallback,
                 span,
             } => f.write_fmt(format_args!(
-                r#"Command(ustr({cmd:?}), {zsh_compadd}, {fallback}, {span:?})"#
+                r#"Command({cmd:?}, {zsh_compadd}, {fallback}, {span:?})"#
             )),
             Self::Sequence { children, span } => {
                 f.write_fmt(format_args!(r#"Sequence(vec!{:?}, {span:?})"#, children))
@@ -388,6 +383,7 @@ fn do_expr_to_dot<W: Write>(
     expr_id: ExprId,
     visited: &mut HashSet<ExprId>,
     arena: &[Expr],
+    interner: Rc<RefCell<Interner>>,
     identifier_prefix: &str,
     recursion_level: usize,
 ) -> std::result::Result<(), std::io::Error> {
@@ -400,18 +396,21 @@ fn do_expr_to_dot<W: Write>(
     let indent = format!("\t{}", str::repeat("\t", recursion_level));
     match arena[expr_id].clone() {
         Expr::Terminal { term, .. } => {
+            let term = interner.borrow().lookup(term).to_owned();
             writeln!(
                 output,
                 r#"{indent}_{identifier_prefix}{expr_id}[label="\"{term}\""];"#
             )?;
         }
         Expr::NontermRef { nonterm, .. } => {
+            let nonterm = interner.borrow().lookup(nonterm).to_owned();
             writeln!(
                 output,
                 r#"{indent}_{identifier_prefix}{expr_id}[label="<{nonterm}>"];"#
             )?;
         }
         Expr::Command { cmd, .. } => {
+            let cmd = interner.borrow().lookup(cmd).to_owned();
             writeln!(
                 output,
                 r#"{indent}_{identifier_prefix}{expr_id}[label="{}"];"#,
@@ -453,6 +452,7 @@ fn do_expr_to_dot<W: Write>(
                     child,
                     visited,
                     arena,
+                    Rc::clone(&interner),
                     identifier_prefix,
                     recursion_level,
                 )?;
@@ -475,6 +475,7 @@ fn do_expr_to_dot<W: Write>(
                     child,
                     visited,
                     arena,
+                    Rc::clone(&interner),
                     identifier_prefix,
                     recursion_level,
                 )?;
@@ -497,6 +498,7 @@ fn do_expr_to_dot<W: Write>(
                     child,
                     visited,
                     arena,
+                    Rc::clone(&interner),
                     identifier_prefix,
                     recursion_level,
                 )?;
@@ -516,6 +518,7 @@ fn do_expr_to_dot<W: Write>(
                 child,
                 visited,
                 arena,
+                Rc::clone(&interner),
                 identifier_prefix,
                 recursion_level,
             )?;
@@ -534,6 +537,7 @@ fn do_expr_to_dot<W: Write>(
                 child,
                 visited,
                 arena,
+                Rc::clone(&interner),
                 identifier_prefix,
                 recursion_level,
             )?;
@@ -556,6 +560,7 @@ fn do_expr_to_dot<W: Write>(
                 root_id,
                 visited,
                 arena,
+                Rc::clone(&interner),
                 subword_identifier_prefix,
                 recursion_level + 1,
             )?;
@@ -569,10 +574,11 @@ fn expr_to_dot<W: Write>(
     output: &mut W,
     root_id: ExprId,
     arena: &[Expr],
+    interner: Rc<RefCell<Interner>>,
 ) -> std::result::Result<(), std::io::Error> {
     writeln!(output, "digraph rx {{")?;
     let mut visited: HashSet<ExprId> = Default::default();
-    do_expr_to_dot(output, root_id, &mut visited, arena, "", 0)?;
+    do_expr_to_dot(output, root_id, &mut visited, arena, interner, "", 0)?;
     writeln!(output, "}}")?;
     Ok(())
 }
@@ -582,9 +588,10 @@ pub fn expr_to_dot_file<P: AsRef<std::path::Path>>(
     path: P,
     root_id: ExprId,
     arena: &[Expr],
+    interner: Rc<RefCell<Interner>>,
 ) -> std::result::Result<(), std::io::Error> {
     let mut file = std::fs::File::create(path)?;
-    expr_to_dot(&mut file, root_id, arena)?;
+    expr_to_dot(&mut file, root_id, arena, interner)?;
     Ok(())
 }
 
@@ -788,13 +795,21 @@ fn description(input: Span) -> IResult<Span, String> {
 
 fn terminal_opt_description_expr<'s>(
     arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
     input: Span<'s>,
 ) -> IResult<Span<'s>, ExprId> {
     let (after, term) = terminal(input)?;
     let (after, descr) = opt(preceded(multiblanks0, description)).parse(after)?;
+    let (term, descr) = {
+        let mut interner = interner.borrow_mut();
+        (
+            interner.intern(&term),
+            descr.map(|descr| interner.intern(&descr)),
+        )
+    };
     let expr = Expr::Terminal {
-        term: ustr(&term),
-        descr: descr.map(|span| ustr(&span)),
+        term,
+        descr,
         fallback: 0,
         span: HumanSpan::from_range(input, after),
     };
@@ -802,17 +817,23 @@ fn terminal_opt_description_expr<'s>(
     Ok((after, id))
 }
 
-fn nonterm(input: Span) -> IResult<Span, (Ustr, HumanSpan)> {
+fn nonterm(interner: Rc<RefCell<Interner>>, input: Span) -> IResult<Span, (StrId, HumanSpan)> {
     let before_nonterm = input;
     let (input, _) = char('<')(input)?;
     let (input, name) = is_not(">")(input)?;
     let (input, _) = char('>')(input)?;
     let nonterm_span = HumanSpan::from_range(before_nonterm, input);
-    Ok((input, (ustr(name.into_fragment()), nonterm_span)))
+    let name = interner.borrow_mut().intern(name.into_fragment());
+    Ok((input, (name, nonterm_span)))
 }
 
-fn nonterm_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
-    let (after, (nonterm, _)) = context("nonterminal", nonterm).parse(input)?;
+fn nonterm_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
+    let (after, (nonterm, _)) =
+        context("nonterminal", |i| nonterm(Rc::clone(&interner), i)).parse(input)?;
     let diagnostic_span = HumanSpan::from_range(input, after);
     let e = Expr::NontermRef {
         nonterm,
@@ -830,11 +851,16 @@ fn triple_bracket_command(input: Span) -> IResult<Span, Span> {
     Ok((input, Span::new(cmd.into_fragment().trim())))
 }
 
-fn command_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
+fn command_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
     let (after, cmd) = triple_bracket_command(input)?;
     let command_span = HumanSpan::from_range(input, after);
+    let cmd = interner.borrow_mut().intern(cmd.into_fragment());
     let e = Expr::Command {
-        cmd: ustr(cmd.into_fragment()),
+        cmd,
         zsh_compadd: false,
         fallback: 0,
         span: command_span,
@@ -843,10 +869,14 @@ fn command_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>,
     Ok((after, id))
 }
 
-fn optional_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
+fn optional_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
     let (after, _) = char('[')(input)?;
     let (after, _) = multiblanks0(after)?;
-    let (after, expr) = expr(arena, after)?;
+    let (after, expr) = expr(arena, Rc::clone(&interner), after)?;
     let (after, _) = multiblanks0(after)?;
     let (after, _) = char(']')(after)?;
     let id = alloc(
@@ -859,10 +889,14 @@ fn optional_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>
     Ok((after, id))
 }
 
-fn parenthesized_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
+fn parenthesized_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
     let (input, _) = char('(')(input)?;
     let (input, _) = multiblanks0(input)?;
-    let (input, e) = expr(arena, input)?;
+    let (input, e) = expr(arena, Rc::clone(&interner), input)?;
     let (input, _) = multiblanks0(input)?;
     let (input, _) = char(')')(input)?;
     Ok((input, e))
@@ -874,25 +908,29 @@ fn many1_tag(input: Span) -> IResult<Span, ()> {
     Ok((input, ()))
 }
 
-fn unary_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
+fn unary_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
     let (after, e) = 'alt: {
-        if let Ok((input, e)) = nonterm_expr(arena, input) {
+        if let Ok((input, e)) = nonterm_expr(arena, Rc::clone(&interner), input) {
             break 'alt (input, e);
         }
 
-        if let Ok((input, e)) = optional_expr(arena, input) {
+        if let Ok((input, e)) = optional_expr(arena, Rc::clone(&interner), input) {
             break 'alt (input, e);
         }
 
-        if let Ok((input, e)) = parenthesized_expr(arena, input) {
+        if let Ok((input, e)) = parenthesized_expr(arena, Rc::clone(&interner), input) {
             break 'alt (input, e);
         }
 
-        if let Ok((input, e)) = command_expr(arena, input) {
+        if let Ok((input, e)) = command_expr(arena, Rc::clone(&interner), input) {
             break 'alt (input, e);
         }
 
-        terminal_opt_description_expr(arena, input)?
+        terminal_opt_description_expr(arena, Rc::clone(&interner), input)?
     };
 
     if let Ok((after, ())) = many1_tag(after) {
@@ -1007,10 +1045,14 @@ pub(crate) fn flatten_expr(arena: &mut Vec<Expr>, expr_id: ExprId) -> ExprId {
         }
     }
 }
-fn subword_sequence_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
-    let (mut after, left) = unary_expr(arena, input)?;
+fn subword_sequence_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
+    let (mut after, left) = unary_expr(arena, Rc::clone(&interner), input)?;
     let mut factors: Vec<ExprId> = vec![left];
-    while let Ok((rest, right)) = unary_expr(arena, after) {
+    while let Ok((rest, right)) = unary_expr(arena, Rc::clone(&interner), after) {
         factors.push(right);
         after = rest;
     }
@@ -1039,15 +1081,17 @@ fn subword_sequence_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<
 
 fn subword_sequence_expr_opt_description<'s>(
     arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
     input: Span<'s>,
 ) -> IResult<Span<'s>, ExprId> {
-    let (after, expr_id) = subword_sequence_expr(arena, input)?;
+    let (after, expr_id) = subword_sequence_expr(arena, Rc::clone(&interner), input)?;
     let (after, description) = opt(preceded(multiblanks0, description)).parse(after)?;
     let result = match description {
         Some(descr) => {
+            let descr = interner.borrow_mut().intern(&descr);
             let e = Expr::DistributiveDescription {
                 child: expr_id,
-                descr: ustr(&descr),
+                descr,
                 span: HumanSpan::from_range(input, after),
             };
             alloc(arena, e)
@@ -1057,11 +1101,16 @@ fn subword_sequence_expr_opt_description<'s>(
     Ok((after, result))
 }
 
-fn sequence_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
-    let (mut after, left) = subword_sequence_expr_opt_description(arena, input)?;
+fn sequence_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
+    let (mut after, left) =
+        subword_sequence_expr_opt_description(arena, Rc::clone(&interner), input)?;
     let mut factors: Vec<ExprId> = vec![left];
     while let Ok((rest, right)) = preceded(multiblanks1, |i| {
-        subword_sequence_expr_opt_description(arena, i)
+        subword_sequence_expr_opt_description(arena, Rc::clone(&interner), i)
     })
     .parse(after)
     {
@@ -1082,18 +1131,26 @@ fn sequence_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>
     Ok((after, result))
 }
 
-fn do_alternative_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
+fn do_alternative_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
     let (input, _) = multiblanks0(input)?;
     let (input, _) = char('|')(input)?;
     let (input, _) = multiblanks0(input)?;
-    let (input, right) = sequence_expr(arena, input)?;
+    let (input, right) = sequence_expr(arena, Rc::clone(&interner), input)?;
     Ok((input, right))
 }
 
-fn alternative_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
-    let (mut after, left) = sequence_expr(arena, input)?;
+fn alternative_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
+    let (mut after, left) = sequence_expr(arena, Rc::clone(&interner), input)?;
     let mut elems: Vec<ExprId> = vec![left];
-    while let Ok((rest, right)) = do_alternative_expr(arena, after) {
+    while let Ok((rest, right)) = do_alternative_expr(arena, Rc::clone(&interner), after) {
         elems.push(right);
         after = rest;
     }
@@ -1111,18 +1168,26 @@ fn alternative_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<
     Ok((after, result))
 }
 
-fn do_fallback_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
+fn do_fallback_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
     let (input, _) = multiblanks0(input)?;
     let (input, _) = tag("||")(input)?;
     let (input, _) = multiblanks0(input)?;
-    let (input, right) = alternative_expr(arena, input)?;
+    let (input, right) = alternative_expr(arena, Rc::clone(&interner), input)?;
     Ok((input, right))
 }
 
-fn fallback_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
-    let (mut after, left) = alternative_expr(arena, input)?;
+fn fallback_expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
+    let (mut after, left) = alternative_expr(arena, Rc::clone(&interner), input)?;
     let mut fallbacks: Vec<ExprId> = vec![left];
-    while let Ok((rest, right)) = do_fallback_expr(arena, after) {
+    while let Ok((rest, right)) = do_fallback_expr(arena, Rc::clone(&interner), after) {
         fallbacks.push(right);
         after = rest;
     }
@@ -1140,8 +1205,12 @@ fn fallback_expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>
     Ok((after, result))
 }
 
-pub(crate) fn expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, ExprId> {
-    fallback_expr(arena, input)
+pub(crate) fn expr<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, ExprId> {
+    fallback_expr(arena, Rc::clone(&interner), input)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1174,7 +1243,7 @@ fn call_variant<'s>(
     let (after, name) = terminal(input)?;
     let name_span = HumanSpan::from_range(input, after);
     let (after, _) = multiblanks1(after)?;
-    let (after, expr) = expr(arena, after)?;
+    let (after, expr) = expr(arena, Rc::clone(&interner), after)?;
     let (after, _) = multiblanks0(after)?;
     let (after, _) = end_of_statement(after)?;
 
@@ -1222,8 +1291,7 @@ fn nonterm_def<'s>(
     {
         return Ok((input, (name, nonterm_span, Some((shell, shell_span)))));
     }
-    if let Ok((input, (name, nonterm_span))) = nonterm(input) {
-        let name = interner.borrow_mut().intern(name.as_str());
+    if let Ok((input, (name, nonterm_span))) = nonterm(interner, input) {
         return Ok((input, (name, nonterm_span, None)));
     }
     fail().parse(input)
@@ -1234,11 +1302,11 @@ fn nonterm_def_statement<'s>(
     interner: Rc<RefCell<Interner>>,
     input: Span<'s>,
 ) -> IResult<Span<'s>, Statement> {
-    let (input, (name, nonterm_span, shell)) = nonterm_def(interner, input)?;
+    let (input, (name, nonterm_span, shell)) = nonterm_def(Rc::clone(&interner), input)?;
     let (input, _) = multiblanks0(input)?;
     let (input, _) = alt((tag("::="), tag("="))).parse(input)?;
     let (input, _) = multiblanks0(input)?;
-    let (input, rhs_expr_id) = expr(arena, input)?;
+    let (input, rhs_expr_id) = expr(arena, Rc::clone(&interner), input)?;
     let (input, _) = multiblanks0(input)?;
     let (input, _) = end_of_statement(input)?;
 
@@ -1287,27 +1355,31 @@ pub(crate) mod tests {
     use Expr::*;
 
     impl Expr {
-        pub(crate) fn term(s: &str) -> Self {
+        pub(crate) fn term(s: &str, interner: Rc<RefCell<Interner>>) -> Self {
             Self::Terminal {
-                term: ustr(s),
+                term: interner.borrow_mut().intern(s),
                 descr: None,
                 fallback: 0,
                 span: HumanSpan::default(),
             }
         }
 
-        pub(crate) fn term_descr(s: &str, d: &str) -> Self {
+        pub(crate) fn term_descr(s: &str, d: &str, interner: Rc<RefCell<Interner>>) -> Self {
+            let (term, descr) = {
+                let mut interner = interner.borrow_mut();
+                (interner.intern(s), interner.intern(d))
+            };
             Self::Terminal {
-                term: ustr(s),
-                descr: Some(ustr(d)),
+                term,
+                descr: Some(descr),
                 fallback: 0,
                 span: HumanSpan::default(),
             }
         }
 
-        pub(crate) fn nontermref(s: &str) -> Self {
+        pub(crate) fn nontermref(s: &str, interner: Rc<RefCell<Interner>>) -> Self {
             Self::NontermRef {
-                nonterm: ustr(s),
+                nonterm: interner.borrow_mut().intern(s),
                 fallback: 0,
                 span: HumanSpan::default(),
             }
@@ -1442,10 +1514,12 @@ pub(crate) mod tests {
     fn parses_subword_expr() {
         const INPUT: &str = r#"--color=<WHEN>"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = subword_sequence_expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) =
+            subword_sequence_expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
-        let e2 = alloc(&mut arena, Expr::term("--color="));
-        let e3 = alloc(&mut arena, Expr::nontermref("WHEN"));
+        let e2 = alloc(&mut arena, Expr::term("--color=", Rc::clone(&interner)));
+        let e3 = alloc(&mut arena, Expr::nontermref("WHEN", Rc::clone(&interner)));
         let e1 = alloc(
             &mut arena,
             Sequence {
@@ -1468,11 +1542,12 @@ pub(crate) mod tests {
     fn parses_prefix_description_expr() {
         const INPUT: &str = r#"--color=<WHEN> "use markers to highlight the matching strings""#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
-        let terminal_expr = Expr::term("--color=");
+        let terminal_expr = Expr::term("--color=", Rc::clone(&interner));
         let terminal_id = alloc(&mut arena, terminal_expr);
-        let nonterm_expr = Expr::nontermref("WHEN");
+        let nonterm_expr = Expr::nontermref("WHEN", Rc::clone(&interner));
         let nonterm_id = alloc(&mut arena, nonterm_expr);
         let sequence_expr = Sequence {
             children: vec![terminal_id, nonterm_id],
@@ -1489,7 +1564,9 @@ pub(crate) mod tests {
             &mut arena,
             DistributiveDescription {
                 child: subword_id,
-                descr: ustr("use markers to highlight the matching strings"),
+                descr: interner
+                    .borrow_mut()
+                    .intern("use markers to highlight the matching strings"),
                 span: Default::default(),
             },
         );
@@ -1501,10 +1578,11 @@ pub(crate) mod tests {
         const INPUT: &str =
             r#"(--color=<WHEN> | --color <WHEN>) "use markers to highlight the matching strings""#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
-        let terminal1_id = alloc(&mut arena, Expr::term("--color="));
-        let nonterm1_id = alloc(&mut arena, Expr::nontermref("WHEN"));
+        let terminal1_id = alloc(&mut arena, Expr::term("--color=", Rc::clone(&interner)));
+        let nonterm1_id = alloc(&mut arena, Expr::nontermref("WHEN", Rc::clone(&interner)));
         let sequence1_id = alloc(
             &mut arena,
             Sequence {
@@ -1513,8 +1591,8 @@ pub(crate) mod tests {
             },
         );
         let subword_id = alloc(&mut arena, Expr::subword(sequence1_id));
-        let terminal2_id = alloc(&mut arena, Expr::term("--color"));
-        let nonterm2_id = alloc(&mut arena, Expr::nontermref("WHEN"));
+        let terminal2_id = alloc(&mut arena, Expr::term("--color", Rc::clone(&interner)));
+        let nonterm2_id = alloc(&mut arena, Expr::nontermref("WHEN", Rc::clone(&interner)));
         let sequence2_id = alloc(
             &mut arena,
             Sequence {
@@ -1533,7 +1611,9 @@ pub(crate) mod tests {
             &mut arena,
             DistributiveDescription {
                 child: alternative_id,
-                descr: ustr("use markers to highlight the matching strings"),
+                descr: interner
+                    .borrow_mut()
+                    .intern("use markers to highlight the matching strings"),
                 span: Default::default(),
             },
         );
@@ -1544,9 +1624,12 @@ pub(crate) mod tests {
     fn parses_word_terminal() {
         const INPUT: &str = r#"foo.bar"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, e) = terminal_opt_description_expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, e) =
+            terminal_opt_description_expr(&mut arena, Rc::clone(&interner), Span::new(INPUT))
+                .unwrap();
         assert!(s.is_empty());
-        let expected = alloc(&mut arena, Expr::term("foo.bar"));
+        let expected = alloc(&mut arena, Expr::term("foo.bar", Rc::clone(&interner)));
         assert!(teq(e, expected, &arena));
     }
 
@@ -1554,9 +1637,12 @@ pub(crate) mod tests {
     fn parses_short_option_terminal() {
         const INPUT: &str = r#"-f"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = terminal_opt_description_expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) =
+            terminal_opt_description_expr(&mut arena, Rc::clone(&interner), Span::new(INPUT))
+                .unwrap();
         assert!(s.is_empty());
-        let expected = alloc(&mut arena, Expr::term("-f"));
+        let expected = alloc(&mut arena, Expr::term("-f", Rc::clone(&interner)));
         assert!(teq(actual, expected, &arena));
     }
 
@@ -1564,9 +1650,12 @@ pub(crate) mod tests {
     fn parses_long_option_terminal() {
         const INPUT: &str = r#"--foo"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = terminal_opt_description_expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) =
+            terminal_opt_description_expr(&mut arena, Rc::clone(&interner), Span::new(INPUT))
+                .unwrap();
         assert!(s.is_empty());
-        let expected = alloc(&mut arena, Expr::term("--foo"));
+        let expected = alloc(&mut arena, Expr::term("--foo", Rc::clone(&interner)));
         assert!(teq(actual, expected, &arena));
     }
 
@@ -1589,9 +1678,10 @@ pub(crate) mod tests {
     fn parses_symbol() {
         const INPUT: &str = "<FILE>";
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = nonterm_expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = nonterm_expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
-        let expected = alloc(&mut arena, Expr::nontermref("FILE"));
+        let expected = alloc(&mut arena, Expr::nontermref("FILE", Rc::clone(&interner)));
         assert!(teq(actual, expected, &arena));
     }
 
@@ -1599,10 +1689,11 @@ pub(crate) mod tests {
     fn parses_command() {
         const INPUT: &str = "{{{ rustup toolchain list | cut -d' ' -f1 }}}";
         let mut arena: Vec<Expr> = Default::default();
-        let (s, e) = command_expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, e) = command_expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
         assert!(
-            matches!(arena[e], Command { cmd, fallback: 0, .. } if cmd == "rustup toolchain list | cut -d' ' -f1")
+            matches!(arena[e], Command { cmd, fallback: 0, .. } if interner.borrow().lookup(cmd) == "rustup toolchain list | cut -d' ' -f1")
         );
     }
 
@@ -1610,12 +1701,15 @@ pub(crate) mod tests {
     fn parses_triple_brackets_command() {
         const INPUT: &str = "{{{ rad patch list | awk '{print $3}' | grep . | grep -vw ID }}}";
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = command_expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = command_expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
         let expected = alloc(
             &mut arena,
             Command {
-                cmd: ustr("rad patch list | awk '{print $3}' | grep . | grep -vw ID"),
+                cmd: interner
+                    .borrow_mut()
+                    .intern("rad patch list | awk '{print $3}' | grep . | grep -vw ID"),
                 zsh_compadd: false,
                 fallback: 0,
                 span: HumanSpan::default(),
@@ -1628,9 +1722,10 @@ pub(crate) mod tests {
     fn parses_optional_expr() {
         const INPUT: &str = "[<foo>]";
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
-        let nonterm_id = alloc(&mut arena, Expr::nontermref("foo"));
+        let nonterm_id = alloc(&mut arena, Expr::nontermref("foo", Rc::clone(&interner)));
         let expected = alloc(
             &mut arena,
             Optional {
@@ -1645,9 +1740,10 @@ pub(crate) mod tests {
     fn parses_one_or_more_expr() {
         const INPUT: &str = "<foo>...";
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
-        let nonterm_id = alloc(&mut arena, Expr::nontermref("foo"));
+        let nonterm_id = alloc(&mut arena, Expr::nontermref("foo", Rc::clone(&interner)));
         let expected = alloc(
             &mut arena,
             Many1 {
@@ -1662,10 +1758,17 @@ pub(crate) mod tests {
     fn parses_sequence_expr() {
         const INPUT: &str = "<first-symbol> <second symbol>";
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
-        let nonterm1_id = alloc(&mut arena, Expr::nontermref("first-symbol"));
-        let nonterm2_id = alloc(&mut arena, Expr::nontermref("second symbol"));
+        let nonterm1_id = alloc(
+            &mut arena,
+            Expr::nontermref("first-symbol", Rc::clone(&interner)),
+        );
+        let nonterm2_id = alloc(
+            &mut arena,
+            Expr::nontermref("second symbol", Rc::clone(&interner)),
+        );
         let expected = alloc(
             &mut arena,
             Sequence {
@@ -1680,10 +1783,11 @@ pub(crate) mod tests {
     fn parses_alternative_expr() {
         const INPUT: &str = "a b | c";
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
-        let a_id = alloc(&mut arena, Expr::term("a"));
-        let b_id = alloc(&mut arena, Expr::term("b"));
+        let a_id = alloc(&mut arena, Expr::term("a", Rc::clone(&interner)));
+        let b_id = alloc(&mut arena, Expr::term("b", Rc::clone(&interner)));
         let seq_id = alloc(
             &mut arena,
             Sequence {
@@ -1691,7 +1795,7 @@ pub(crate) mod tests {
                 span: Default::default(),
             },
         );
-        let c_id = alloc(&mut arena, Expr::term("c"));
+        let c_id = alloc(&mut arena, Expr::term("c", Rc::clone(&interner)));
         let expected = alloc(
             &mut arena,
             Alternative {
@@ -1706,11 +1810,12 @@ pub(crate) mod tests {
     fn parses_parenthesised_expr() {
         const INPUT: &str = r#"a (b | c)"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
-        let a_id = alloc(&mut arena, Expr::term("a"));
-        let b_id = alloc(&mut arena, Expr::term("b"));
-        let c_id = alloc(&mut arena, Expr::term("c"));
+        let a_id = alloc(&mut arena, Expr::term("a", Rc::clone(&interner)));
+        let b_id = alloc(&mut arena, Expr::term("b", Rc::clone(&interner)));
+        let c_id = alloc(&mut arena, Expr::term("c", Rc::clone(&interner)));
         let alt_id = alloc(
             &mut arena,
             Alternative {
@@ -1744,7 +1849,7 @@ pub(crate) mod tests {
             unreachable!()
         };
         assert_eq!(interner.borrow().lookup(head), "foo");
-        let expected = alloc(&mut arena, Expr::term("bar"));
+        let expected = alloc(&mut arena, Expr::term("bar", Rc::clone(&interner)));
         assert!(teq(actual, expected, &arena));
     }
 
@@ -1767,7 +1872,7 @@ foo baz;
             _ => panic!("Expected CallVariant"),
         };
         assert_eq!(g.interner.borrow().lookup(*head), "foo");
-        let expected_bar_id = alloc(&mut g.arena, Expr::term("bar"));
+        let expected_bar_id = alloc(&mut g.arena, Expr::term("bar", Rc::clone(&g.interner)));
         assert!(teq(*actual_expr_id, expected_bar_id, &g.arena));
 
         // Statement 2
@@ -1780,7 +1885,7 @@ foo baz;
             _ => panic!("Expected CallVariant"),
         };
         assert_eq!(g.interner.borrow().lookup(*head), "foo");
-        let expected_baz_id = alloc(&mut g.arena, Expr::term("baz"));
+        let expected_baz_id = alloc(&mut g.arena, Expr::term("baz", Rc::clone(&g.interner)));
         assert!(teq(*actual_expr_id, expected_baz_id, &g.arena));
     }
 
@@ -1802,10 +1907,13 @@ foo baz;
 
         assert_eq!(g.interner.borrow().lookup(head), "darcs");
 
-        let help_id = alloc(&mut g.arena, Expr::term("help"));
+        let help_id = alloc(&mut g.arena, Expr::term("help", Rc::clone(&g.interner)));
 
-        let v_id = alloc(&mut g.arena, Expr::term("-v"));
-        let verbose_id = alloc(&mut g.arena, Expr::term("--verbose"));
+        let v_id = alloc(&mut g.arena, Expr::term("-v", Rc::clone(&g.interner)));
+        let verbose_id = alloc(
+            &mut g.arena,
+            Expr::term("--verbose", Rc::clone(&g.interner)),
+        );
         let v_alt_id = alloc(
             &mut g.arena,
             Alternative {
@@ -1814,8 +1922,8 @@ foo baz;
             },
         );
 
-        let q_id = alloc(&mut g.arena, Expr::term("-q"));
-        let quiet_id = alloc(&mut g.arena, Expr::term("--quiet"));
+        let q_id = alloc(&mut g.arena, Expr::term("-q", Rc::clone(&g.interner)));
+        let quiet_id = alloc(&mut g.arena, Expr::term("--quiet", Rc::clone(&g.interner)));
         let q_alt_id = alloc(
             &mut g.arena,
             Alternative {
@@ -1839,7 +1947,10 @@ foo baz;
             },
         );
 
-        let darcs_subcommand_id = alloc(&mut g.arena, Expr::term("DARCS_SUBCOMMAND"));
+        let darcs_subcommand_id = alloc(
+            &mut g.arena,
+            Expr::term("DARCS_SUBCOMMAND", Rc::clone(&g.interner)),
+        );
         let optional_subcommand_id = alloc(
             &mut g.arena,
             Optional {
@@ -1847,7 +1958,10 @@ foo baz;
                 span: Default::default(),
             },
         );
-        let darcs_command_id = alloc(&mut g.arena, Expr::nontermref("DARCS_COMMAND"));
+        let darcs_command_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("DARCS_COMMAND", Rc::clone(&g.interner)),
+        );
         let seq_command_id = alloc(
             &mut g.arena,
             Sequence {
@@ -1936,7 +2050,10 @@ grep [<OPTION>]... <PATTERNS> [<FILE>]...;
         };
         assert_eq!(g.interner.borrow().lookup(*head), "grep");
 
-        let option_nonterm_id = alloc(&mut g.arena, Expr::nontermref("OPTION"));
+        let option_nonterm_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("OPTION", Rc::clone(&g.interner)),
+        );
         let optional_option_id = alloc(
             &mut g.arena,
             Optional {
@@ -1951,8 +2068,14 @@ grep [<OPTION>]... <PATTERNS> [<FILE>]...;
                 span: Default::default(),
             },
         );
-        let patterns_nonterm_id = alloc(&mut g.arena, Expr::nontermref("PATTERNS"));
-        let file_nonterm_id = alloc(&mut g.arena, Expr::nontermref("FILE"));
+        let patterns_nonterm_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("PATTERNS", Rc::clone(&g.interner)),
+        );
+        let file_nonterm_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("FILE", Rc::clone(&g.interner)),
+        );
         let optional_file_id = alloc(
             &mut g.arena,
             Optional {
@@ -1988,8 +2111,11 @@ grep [<OPTION>]... <PATTERNS> [<FILE>]...;
         };
         assert_eq!(g.interner.borrow().lookup(*symbol), "OPTION");
         assert!(shell.is_none());
-        let color_term_id = alloc(&mut g.arena, Expr::term("--color"));
-        let when_nonterm_id = alloc(&mut g.arena, Expr::nontermref("WHEN"));
+        let color_term_id = alloc(&mut g.arena, Expr::term("--color", Rc::clone(&g.interner)));
+        let when_nonterm_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("WHEN", Rc::clone(&g.interner)),
+        );
         let expected_expr2_id = alloc(
             &mut g.arena,
             Sequence {
@@ -2011,9 +2137,9 @@ grep [<OPTION>]... <PATTERNS> [<FILE>]...;
         };
         assert_eq!(g.interner.borrow().lookup(*symbol), "WHEN");
         assert!(shell.is_none());
-        let always_term_id = alloc(&mut g.arena, Expr::term("always"));
-        let never_term_id = alloc(&mut g.arena, Expr::term("never"));
-        let auto_term_id = alloc(&mut g.arena, Expr::term("auto"));
+        let always_term_id = alloc(&mut g.arena, Expr::term("always", Rc::clone(&g.interner)));
+        let never_term_id = alloc(&mut g.arena, Expr::term("never", Rc::clone(&g.interner)));
+        let auto_term_id = alloc(&mut g.arena, Expr::term("auto", Rc::clone(&g.interner)));
         let expected_expr3_id = alloc(
             &mut g.arena,
             Alternative {
@@ -2059,10 +2185,22 @@ grep [<OPTION>]... <PATTERNS> [<FILE>]...;
         assert_eq!(g.interner.borrow().lookup(*symbol), "OPTION");
         assert!(shell.is_none());
 
-        let extended_regexp_id = alloc(&mut g.arena, Expr::term("--extended-regexp"));
-        let fixed_strings_id = alloc(&mut g.arena, Expr::term("--fixed-strings"));
-        let basic_regexp_id = alloc(&mut g.arena, Expr::term("--basic-regexp"));
-        let perl_regexp_id = alloc(&mut g.arena, Expr::term("--perl-regexp"));
+        let extended_regexp_id = alloc(
+            &mut g.arena,
+            Expr::term("--extended-regexp", Rc::clone(&g.interner)),
+        );
+        let fixed_strings_id = alloc(
+            &mut g.arena,
+            Expr::term("--fixed-strings", Rc::clone(&g.interner)),
+        );
+        let basic_regexp_id = alloc(
+            &mut g.arena,
+            Expr::term("--basic-regexp", Rc::clone(&g.interner)),
+        );
+        let perl_regexp_id = alloc(
+            &mut g.arena,
+            Expr::term("--perl-regexp", Rc::clone(&g.interner)),
+        );
 
         let expected_expr_id = alloc(
             &mut g.arena,
@@ -2098,11 +2236,14 @@ cargo [+{{{ rustup toolchain list | cut -d' ' -f1 }}}]
         };
         assert_eq!(g.interner.borrow().lookup(*head), "cargo");
 
-        let plus_id = alloc(&mut g.arena, Expr::term("+"));
+        let plus_id = alloc(&mut g.arena, Expr::term("+", Rc::clone(&g.interner)));
         let cmd_id = alloc(
             &mut g.arena,
             Command {
-                cmd: ustr("rustup toolchain list | cut -d' ' -f1"),
+                cmd: g
+                    .interner
+                    .borrow_mut()
+                    .intern("rustup toolchain list | cut -d' ' -f1"),
                 zsh_compadd: false,
                 fallback: 0,
                 span: HumanSpan::default(),
@@ -2124,7 +2265,10 @@ cargo [+{{{ rustup toolchain list | cut -d' ' -f1 }}}]
             },
         );
 
-        let options_id = alloc(&mut g.arena, Expr::nontermref("OPTIONS"));
+        let options_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("OPTIONS", Rc::clone(&g.interner)),
+        );
         let optional2_id = alloc(
             &mut g.arena,
             Optional {
@@ -2133,7 +2277,10 @@ cargo [+{{{ rustup toolchain list | cut -d' ' -f1 }}}]
             },
         );
 
-        let command_id = alloc(&mut g.arena, Expr::nontermref("COMMAND"));
+        let command_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("COMMAND", Rc::clone(&g.interner)),
+        );
         let optional3_id = alloc(
             &mut g.arena,
             Optional {
@@ -2173,8 +2320,11 @@ grep --color=<WHEN> --version;
         };
         assert_eq!(g.interner.borrow().lookup(*head), "grep");
 
-        let color_eq_id = alloc(&mut g.arena, Expr::term("--color="));
-        let when_nonterm_id = alloc(&mut g.arena, Expr::nontermref("WHEN"));
+        let color_eq_id = alloc(&mut g.arena, Expr::term("--color=", Rc::clone(&g.interner)));
+        let when_nonterm_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("WHEN", Rc::clone(&g.interner)),
+        );
         let subword_seq_id = alloc(
             &mut g.arena,
             Sequence {
@@ -2183,7 +2333,10 @@ grep --color=<WHEN> --version;
             },
         );
         let subword_id = alloc(&mut g.arena, Expr::subword(subword_seq_id));
-        let version_id = alloc(&mut g.arena, Expr::term("--version"));
+        let version_id = alloc(
+            &mut g.arena,
+            Expr::term("--version", Rc::clone(&g.interner)),
+        );
         let expected_expr1_id = alloc(
             &mut g.arena,
             Sequence {
@@ -2206,9 +2359,9 @@ grep --color=<WHEN> --version;
         assert_eq!(g.interner.borrow().lookup(*symbol), "WHEN");
         assert!(shell.is_none());
 
-        let always_id = alloc(&mut g.arena, Expr::term("always"));
-        let never_id = alloc(&mut g.arena, Expr::term("never"));
-        let auto_id = alloc(&mut g.arena, Expr::term("auto"));
+        let always_id = alloc(&mut g.arena, Expr::term("always", Rc::clone(&g.interner)));
+        let never_id = alloc(&mut g.arena, Expr::term("never", Rc::clone(&g.interner)));
+        let auto_id = alloc(&mut g.arena, Expr::term("auto", Rc::clone(&g.interner)));
         let expected_expr2_id = alloc(
             &mut g.arena,
             Alternative {
@@ -2237,10 +2390,10 @@ grep --color=(always | never | auto);
         };
         assert_eq!(g.interner.borrow().lookup(*head), "grep");
 
-        let color_eq_id = alloc(&mut g.arena, Expr::term("--color="));
-        let always_id = alloc(&mut g.arena, Expr::term("always"));
-        let never_id = alloc(&mut g.arena, Expr::term("never"));
-        let auto_id = alloc(&mut g.arena, Expr::term("auto"));
+        let color_eq_id = alloc(&mut g.arena, Expr::term("--color=", Rc::clone(&g.interner)));
+        let always_id = alloc(&mut g.arena, Expr::term("always", Rc::clone(&g.interner)));
+        let never_id = alloc(&mut g.arena, Expr::term("never", Rc::clone(&g.interner)));
+        let auto_id = alloc(&mut g.arena, Expr::term("auto", Rc::clone(&g.interner)));
         let alt_id = alloc(
             &mut g.arena,
             Alternative {
@@ -2282,8 +2435,11 @@ strace -e <EXPR>;
             _ => panic!("Expected CallVariant"),
         };
         assert_eq!(g.interner.borrow().lookup(*head), "strace");
-        let e_id = alloc(&mut g.arena, Expr::term("-e"));
-        let expr_nonterm_id = alloc(&mut g.arena, Expr::nontermref("EXPR"));
+        let e_id = alloc(&mut g.arena, Expr::term("-e", Rc::clone(&g.interner)));
+        let expr_nonterm_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("EXPR", Rc::clone(&g.interner)),
+        );
         let expected_expr1_id = alloc(
             &mut g.arena,
             Sequence {
@@ -2305,8 +2461,11 @@ strace -e <EXPR>;
         };
         assert_eq!(g.interner.borrow().lookup(*symbol), "EXPR");
         assert!(shell.is_none());
-        let qualifier_nonterm_id = alloc(&mut g.arena, Expr::nontermref("qualifier"));
-        let eq_id = alloc(&mut g.arena, Expr::term("="));
+        let qualifier_nonterm_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("qualifier", Rc::clone(&g.interner)),
+        );
+        let eq_id = alloc(&mut g.arena, Expr::term("=", Rc::clone(&g.interner)));
         let seq1_id = alloc(
             &mut g.arena,
             Sequence {
@@ -2321,7 +2480,7 @@ strace -e <EXPR>;
                 span: Default::default(),
             },
         );
-        let bang_id = alloc(&mut g.arena, Expr::term("!"));
+        let bang_id = alloc(&mut g.arena, Expr::term("!", Rc::clone(&g.interner)));
         let opt2_id = alloc(
             &mut g.arena,
             Optional {
@@ -2329,9 +2488,15 @@ strace -e <EXPR>;
                 span: Default::default(),
             },
         );
-        let value_nonterm_id = alloc(&mut g.arena, Expr::nontermref("value"));
-        let comma_id = alloc(&mut g.arena, Expr::term(","));
-        let value_nonterm2_id = alloc(&mut g.arena, Expr::nontermref("value"));
+        let value_nonterm_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("value", Rc::clone(&g.interner)),
+        );
+        let comma_id = alloc(&mut g.arena, Expr::term(",", Rc::clone(&g.interner)));
+        let value_nonterm2_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("value", Rc::clone(&g.interner)),
+        );
         let seq2_id = alloc(
             &mut g.arena,
             Sequence {
@@ -2375,10 +2540,10 @@ strace -e <EXPR>;
         };
         assert_eq!(g.interner.borrow().lookup(*symbol), "qualifier");
         assert!(shell.is_none());
-        let trace_id = alloc(&mut g.arena, Expr::term("trace"));
-        let read_id = alloc(&mut g.arena, Expr::term("read"));
-        let write_id = alloc(&mut g.arena, Expr::term("write"));
-        let fault_id = alloc(&mut g.arena, Expr::term("fault"));
+        let trace_id = alloc(&mut g.arena, Expr::term("trace", Rc::clone(&g.interner)));
+        let read_id = alloc(&mut g.arena, Expr::term("read", Rc::clone(&g.interner)));
+        let write_id = alloc(&mut g.arena, Expr::term("write", Rc::clone(&g.interner)));
+        let fault_id = alloc(&mut g.arena, Expr::term("fault", Rc::clone(&g.interner)));
         let expected_expr3_id = alloc(
             &mut g.arena,
             Alternative {
@@ -2400,9 +2565,9 @@ strace -e <EXPR>;
         };
         assert_eq!(g.interner.borrow().lookup(*symbol), "value");
         assert!(shell.is_none());
-        let file_percent_id = alloc(&mut g.arena, Expr::term("%file"));
-        let file_id = alloc(&mut g.arena, Expr::term("file"));
-        let all_id = alloc(&mut g.arena, Expr::term("all"));
+        let file_percent_id = alloc(&mut g.arena, Expr::term("%file", Rc::clone(&g.interner)));
+        let file_id = alloc(&mut g.arena, Expr::term("file", Rc::clone(&g.interner)));
+        let all_id = alloc(&mut g.arena, Expr::term("all", Rc::clone(&g.interner)));
         let expected_expr4_id = alloc(
             &mut g.arena,
             Alternative {
@@ -2435,12 +2600,21 @@ lsof -s<PROTOCOL>:<STATE-SPEC>[,<STATE-SPEC>]...;
             _ => panic!("Expected CallVariant"),
         };
         assert_eq!(g.interner.borrow().lookup(*head), "lsof");
-        let s_id = alloc(&mut g.arena, Expr::term("-s"));
-        let protocol_id = alloc(&mut g.arena, Expr::nontermref("PROTOCOL"));
-        let colon_id = alloc(&mut g.arena, Expr::term(":"));
-        let state_spec_id = alloc(&mut g.arena, Expr::nontermref("STATE-SPEC"));
-        let comma_id = alloc(&mut g.arena, Expr::term(","));
-        let state_spec2_id = alloc(&mut g.arena, Expr::nontermref("STATE-SPEC"));
+        let s_id = alloc(&mut g.arena, Expr::term("-s", Rc::clone(&g.interner)));
+        let protocol_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("PROTOCOL", Rc::clone(&g.interner)),
+        );
+        let colon_id = alloc(&mut g.arena, Expr::term(":", Rc::clone(&g.interner)));
+        let state_spec_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("STATE-SPEC", Rc::clone(&g.interner)),
+        );
+        let comma_id = alloc(&mut g.arena, Expr::term(",", Rc::clone(&g.interner)));
+        let state_spec2_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("STATE-SPEC", Rc::clone(&g.interner)),
+        );
         let seq_id = alloc(
             &mut g.arena,
             Sequence {
@@ -2484,8 +2658,8 @@ lsof -s<PROTOCOL>:<STATE-SPEC>[,<STATE-SPEC>]...;
         };
         assert_eq!(g.interner.borrow().lookup(*symbol), "PROTOCOL");
         assert!(shell.is_none());
-        let tcp_id = alloc(&mut g.arena, Expr::term("TCP"));
-        let udp_id = alloc(&mut g.arena, Expr::term("UDP"));
+        let tcp_id = alloc(&mut g.arena, Expr::term("TCP", Rc::clone(&g.interner)));
+        let udp_id = alloc(&mut g.arena, Expr::term("UDP", Rc::clone(&g.interner)));
         let expected_expr2_id = alloc(
             &mut g.arena,
             Alternative {
@@ -2507,7 +2681,7 @@ lsof -s<PROTOCOL>:<STATE-SPEC>[,<STATE-SPEC>]...;
         };
         assert_eq!(g.interner.borrow().lookup(*symbol), "STATE-SPEC");
         assert!(shell.is_none());
-        let caret_id = alloc(&mut g.arena, Expr::term("^"));
+        let caret_id = alloc(&mut g.arena, Expr::term("^", Rc::clone(&g.interner)));
         let opt_caret_id = alloc(
             &mut g.arena,
             Optional {
@@ -2515,7 +2689,10 @@ lsof -s<PROTOCOL>:<STATE-SPEC>[,<STATE-SPEC>]...;
                 span: Default::default(),
             },
         );
-        let state_id = alloc(&mut g.arena, Expr::nontermref("STATE"));
+        let state_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("STATE", Rc::clone(&g.interner)),
+        );
         let subword_seq2_id = alloc(
             &mut g.arena,
             Sequence {
@@ -2538,8 +2715,8 @@ lsof -s<PROTOCOL>:<STATE-SPEC>[,<STATE-SPEC>]...;
         };
         assert_eq!(g.interner.borrow().lookup(*symbol), "STATE");
         assert!(shell.is_none());
-        let listen_id = alloc(&mut g.arena, Expr::term("LISTEN"));
-        let closed_id = alloc(&mut g.arena, Expr::term("CLOSED"));
+        let listen_id = alloc(&mut g.arena, Expr::term("LISTEN", Rc::clone(&g.interner)));
+        let closed_id = alloc(&mut g.arena, Expr::term("CLOSED", Rc::clone(&g.interner)));
         let expected_expr4_id = alloc(
             &mut g.arena,
             Alternative {
@@ -2570,8 +2747,11 @@ cargo [+<toolchain>] [<OPTIONS>] [<COMMAND>];
         };
         assert_eq!(g.interner.borrow().lookup(*head), "cargo");
 
-        let plus_id = alloc(&mut g.arena, Expr::term("+"));
-        let toolchain_id = alloc(&mut g.arena, Expr::nontermref("toolchain"));
+        let plus_id = alloc(&mut g.arena, Expr::term("+", Rc::clone(&g.interner)));
+        let toolchain_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("toolchain", Rc::clone(&g.interner)),
+        );
         let subword_seq_id = alloc(
             &mut g.arena,
             Sequence {
@@ -2588,7 +2768,10 @@ cargo [+<toolchain>] [<OPTIONS>] [<COMMAND>];
             },
         );
 
-        let options_id = alloc(&mut g.arena, Expr::nontermref("OPTIONS"));
+        let options_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("OPTIONS", Rc::clone(&g.interner)),
+        );
         let opt2_id = alloc(
             &mut g.arena,
             Optional {
@@ -2597,7 +2780,10 @@ cargo [+<toolchain>] [<OPTIONS>] [<COMMAND>];
             },
         );
 
-        let command_id = alloc(&mut g.arena, Expr::nontermref("COMMAND"));
+        let command_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("COMMAND", Rc::clone(&g.interner)),
+        );
         let opt3_id = alloc(
             &mut g.arena,
             Optional {
@@ -2630,7 +2816,10 @@ cargo [+<toolchain>] [<OPTIONS>] [<COMMAND>];
         let expected_expr2_id = alloc(
             &mut g.arena,
             Command {
-                cmd: ustr("rustup toolchain list | cut -d' ' -f1"),
+                cmd: g
+                    .interner
+                    .borrow_mut()
+                    .intern("rustup toolchain list | cut -d' ' -f1"),
                 zsh_compadd: false,
                 fallback: 0,
                 span: HumanSpan::default(),
@@ -2659,13 +2848,15 @@ cargo [+<toolchain>] [<OPTIONS>] [<COMMAND>];
     fn parses_term_descr() {
         const INPUT: &str = r#"--extended-regexp "PATTERNS are extended regular expressions""#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
         let expected = alloc(
             &mut arena,
             Expr::term_descr(
                 "--extended-regexp",
                 "PATTERNS are extended regular expressions",
+                Rc::clone(&interner),
             ),
         );
         assert!(teq(actual, expected, &arena));
@@ -2675,13 +2866,18 @@ cargo [+<toolchain>] [<OPTIONS>] [<COMMAND>];
     fn parses_term_descr_arg() {
         const INPUT: &str = r#"--context "print NUM lines of output context" <NUM>"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, actual) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, actual) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
         let term_id = alloc(
             &mut arena,
-            Expr::term_descr("--context", "print NUM lines of output context"),
+            Expr::term_descr(
+                "--context",
+                "print NUM lines of output context",
+                Rc::clone(&interner),
+            ),
         );
-        let nonterm_id = alloc(&mut arena, Expr::nontermref("NUM"));
+        let nonterm_id = alloc(&mut arena, Expr::nontermref("NUM", Rc::clone(&interner)));
         let expected = alloc(
             &mut arena,
             Sequence {
@@ -2713,6 +2909,7 @@ grep --extended-regexp "PATTERNS are extended regular expressions";
             Expr::term_descr(
                 "--extended-regexp",
                 "PATTERNS are extended regular expressions",
+                Rc::clone(&g.interner),
             ),
         );
         assert!(teq(actual, expected, &g.arena));
@@ -2732,7 +2929,7 @@ grep --extended-regexp "PATTERNS are extended regular expressions";
             _ => panic!("Expected CallVariant"),
         };
         assert_eq!(g.interner.borrow().lookup(*head), "foo.sh");
-        let h_id = alloc(&mut g.arena, Expr::term("-h"));
+        let h_id = alloc(&mut g.arena, Expr::term("-h", Rc::clone(&g.interner)));
         let expected_expr_id = alloc(
             &mut g.arena,
             Optional {
@@ -2759,12 +2956,13 @@ grep --extended-regexp "PATTERNS are extended regular expressions";
     fn parses_fallback_expr() {
         const INPUT: &str = r#"cmd (foo || bar)"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, e) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, e) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
 
-        let cmd_id = alloc(&mut arena, Expr::term("cmd"));
-        let foo_id = alloc(&mut arena, Expr::term("foo"));
-        let bar_id = alloc(&mut arena, Expr::term("bar"));
+        let cmd_id = alloc(&mut arena, Expr::term("cmd", Rc::clone(&interner)));
+        let foo_id = alloc(&mut arena, Expr::term("foo", Rc::clone(&interner)));
+        let bar_id = alloc(&mut arena, Expr::term("bar", Rc::clone(&interner)));
         let fallback_id = alloc(
             &mut arena,
             Fallback {
@@ -2787,23 +2985,24 @@ grep --extended-regexp "PATTERNS are extended regular expressions";
     fn parses_git_commit_range_subword() {
         const INPUT: &str = r#"{{{ git tag }}}..{{{ git tag }}}"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, e) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, e) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
 
         let git_tag1_id = alloc(
             &mut arena,
             Command {
-                cmd: ustr("git tag"),
+                cmd: interner.borrow_mut().intern("git tag"),
                 zsh_compadd: false,
                 fallback: 0,
                 span: HumanSpan::default(),
             },
         );
-        let dotdot_id = alloc(&mut arena, Expr::term(".."));
+        let dotdot_id = alloc(&mut arena, Expr::term("..", Rc::clone(&interner)));
         let git_tag2_id = alloc(
             &mut arena,
             Command {
-                cmd: ustr("git tag"),
+                cmd: interner.borrow_mut().intern("git tag"),
                 zsh_compadd: false,
                 fallback: 0,
                 span: HumanSpan::default(),
@@ -2825,12 +3024,13 @@ grep --extended-regexp "PATTERNS are extended regular expressions";
     fn parses_quoted_operators() {
         const INPUT: &str = r#"<_>\...<_>"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, e) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, e) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
 
-        let left = alloc(&mut arena, Expr::nontermref("_"));
-        let sep = alloc(&mut arena, Expr::term("..."));
-        let right = alloc(&mut arena, Expr::nontermref("_"));
+        let left = alloc(&mut arena, Expr::nontermref("_", Rc::clone(&interner)));
+        let sep = alloc(&mut arena, Expr::term("...", Rc::clone(&interner)));
+        let right = alloc(&mut arena, Expr::nontermref("_", Rc::clone(&interner)));
         let seq = alloc(
             &mut arena,
             Sequence {
@@ -2847,11 +3047,12 @@ grep --extended-regexp "PATTERNS are extended regular expressions";
     fn ignores_form_feed() {
         const INPUT: &str = "cmd \u{000C} \u{000C} \u{000C}\u{000C} foo";
         let mut arena: Vec<Expr> = Default::default();
-        let (s, e) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, e) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
 
-        let cmd_id = alloc(&mut arena, Expr::term("cmd"));
-        let foo_id = alloc(&mut arena, Expr::term("foo"));
+        let cmd_id = alloc(&mut arena, Expr::term("cmd", Rc::clone(&interner)));
+        let foo_id = alloc(&mut arena, Expr::term("foo", Rc::clone(&interner)));
         let expected_expr_id = alloc(
             &mut arena,
             Sequence {

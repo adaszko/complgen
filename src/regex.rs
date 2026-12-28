@@ -1,10 +1,13 @@
 use crate::check::ValidGrammar;
+use crate::intern::Interner;
 use crate::{Error, Result};
 use indexmap::IndexSet;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::{cell::OnceCell, collections::BTreeMap, io::Write};
 
 use roaring::RoaringBitmap;
-use ustr::Ustr;
+use ustr::{Ustr, ustr};
 
 use crate::parse::{Expr, ExprId, HumanSpan};
 
@@ -295,6 +298,7 @@ impl RegexNode {
 fn do_from_expr(
     expr_id: ExprId,
     expr_arena: &[Expr],
+    interner: Rc<RefCell<Interner>>,
     node_arena: &mut Vec<RegexNode>,
     input_from_position: &mut Vec<RegexInput>,
     subwords: &mut RegexInternPool,
@@ -306,10 +310,18 @@ fn do_from_expr(
             fallback: level,
             span,
         } => {
+            // Temporary Stage 3 shim until RegexInput uses StrId
+            let (literal, description) = {
+                let interner = interner.borrow();
+                (
+                    ustr(interner.lookup(*term)),
+                    description.map(|d| ustr(interner.lookup(d))),
+                )
+            };
             let result = RegexNode::Terminal(input_from_position.len() as Position);
             let input = RegexInput::Literal {
-                literal: *term,
-                description: *description,
+                literal,
+                description,
                 fallback_level: *level,
                 span: *span,
             };
@@ -321,7 +333,7 @@ fn do_from_expr(
             fallback,
             span,
         } => {
-            let subword_regex = Regex::from_expr(*root_id, expr_arena, subwords)?;
+            let subword_regex = Regex::from_expr(*root_id, expr_arena, interner, subwords)?;
             let subword_regex_id = subwords.intern(subword_regex);
             let result = RegexNode::Subword(input_from_position.len() as Position);
             let input = RegexInput::Subword {
@@ -337,9 +349,11 @@ fn do_from_expr(
             fallback,
             span,
         } => {
+            // Temporary Stage 3 shim until RegexInput uses StrId
+            let nonterm = ustr(interner.borrow().lookup(*nonterm));
             let result = RegexNode::Nonterminal(input_from_position.len() as Position);
             let input = RegexInput::Nonterminal {
-                nonterm: *nonterm,
+                nonterm,
                 fallback_level: *fallback,
                 span: *span,
             };
@@ -352,9 +366,11 @@ fn do_from_expr(
             fallback,
             span,
         } => {
+            // Temporary Stage 3 shim until RegexInput uses StrId
+            let cmd = ustr(interner.borrow().lookup(*cmd));
             let result = RegexNode::Command(input_from_position.len() as Position);
             let input = RegexInput::Command {
-                cmd: *cmd,
+                cmd,
                 zsh_compadd: *zsh_compadd,
                 fallback_level: *fallback,
                 span: *span,
@@ -371,6 +387,7 @@ fn do_from_expr(
                     do_from_expr(
                         *subexpr_id,
                         expr_arena,
+                        Rc::clone(&interner),
                         node_arena,
                         input_from_position,
                         subwords,
@@ -391,6 +408,7 @@ fn do_from_expr(
                     do_from_expr(
                         *subexpr_id,
                         expr_arena,
+                        Rc::clone(&interner),
                         node_arena,
                         input_from_position,
                         subwords,
@@ -405,6 +423,7 @@ fn do_from_expr(
             let subregex = do_from_expr(
                 *subexpr,
                 expr_arena,
+                interner,
                 node_arena,
                 input_from_position,
                 subwords,
@@ -417,6 +436,7 @@ fn do_from_expr(
             let subregex_id = do_from_expr(
                 *subexpr,
                 expr_arena,
+                interner,
                 node_arena,
                 input_from_position,
                 subwords,
@@ -436,6 +456,7 @@ fn do_from_expr(
                     do_from_expr(
                         *subexpr_id,
                         expr_arena,
+                        Rc::clone(&interner),
                         node_arena,
                         input_from_position,
                         subwords,
@@ -654,16 +675,29 @@ impl RegexInternPool {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Regex {
     pub root_id: RegexNodeId,
     pub input_from_position: Vec<RegexInput>,
     pub endmarker_position: Position,
     pub arena: Vec<RegexNode>,
     follow_cache: OnceCell<BTreeMap<Position, RoaringBitmap>>,
+    pub interner: Rc<RefCell<Interner>>,
 }
 
-// Ignore `follow_cache`
+impl std::fmt::Debug for Regex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Regex")
+            .field("root_id", &self.root_id)
+            .field("input_from_position", &self.input_from_position)
+            .field("endmarker_position", &self.endmarker_position)
+            .field("arena", &self.arena)
+            .field("follow_cache", &self.follow_cache)
+            .finish_non_exhaustive()
+    }
+}
+
+// Ignore `follow_cache` and `interner`
 impl PartialEq for Regex {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -672,6 +706,7 @@ impl PartialEq for Regex {
             endmarker_position: self_endmarker_position,
             arena: self_arena,
             follow_cache: _,
+            interner: _,
         } = self;
 
         let Self {
@@ -680,6 +715,7 @@ impl PartialEq for Regex {
             endmarker_position: other_endmarker_position,
             arena: other_arena,
             follow_cache: _,
+            interner: _,
         } = other;
 
         self_root_id == other_root_id
@@ -689,10 +725,10 @@ impl PartialEq for Regex {
     }
 }
 
-// Ignore `follow_cache`
+// Ignore `follow_cache` and `interner`
 impl Eq for Regex {}
 
-// Ignore `follow_cache`
+// Ignore `follow_cache` and `interner`
 impl std::hash::Hash for Regex {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.root_id.hash(state);
@@ -707,7 +743,7 @@ impl Regex {
         v: &ValidGrammar,
         subword_regexes: &mut RegexInternPool,
     ) -> Result<Self> {
-        let regex = Self::from_expr(v.expr, &v.arena, subword_regexes)?;
+        let regex = Self::from_expr(v.expr, &v.arena, Rc::clone(&v.interner), subword_regexes)?;
         regex.check_ambiguities(subword_regexes)?;
         Ok(regex)
     }
@@ -715,6 +751,7 @@ impl Regex {
     pub(crate) fn from_expr(
         root_expr_id: ExprId,
         expr_arena: &[Expr],
+        interner: Rc<RefCell<Interner>>,
         subwords: &mut RegexInternPool,
     ) -> Result<Self> {
         let mut input_from_position: Vec<RegexInput> = Default::default();
@@ -722,6 +759,7 @@ impl Regex {
         let regex = do_from_expr(
             root_expr_id,
             expr_arena,
+            Rc::clone(&interner),
             &mut node_arena,
             &mut input_from_position,
             subwords,
@@ -737,6 +775,7 @@ impl Regex {
             input_from_position,
             arena: node_arena,
             follow_cache: Default::default(),
+            interner,
         };
         Ok(retval)
     }

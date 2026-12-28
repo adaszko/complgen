@@ -1476,10 +1476,10 @@ mod tests {
     use std::rc::Rc;
 
     use crate::check::ValidGrammar;
+    use crate::intern::Interner;
     use crate::parse::{Expr, ExprId, Grammar, HumanSpan, Shell, alloc};
     use crate::regex::{Regex, RegexInternPool};
     use Expr::*;
-    use itertools::Itertools;
     use proptest::bits::{u64, usize};
     use proptest::test_runner::TestRng;
 
@@ -1596,9 +1596,10 @@ mod tests {
     #[test]
     fn minimal_example() {
         let mut arena: Vec<Expr> = Default::default();
-        let expr = alloc(&mut arena, Expr::term("foo"));
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let expr = alloc(&mut arena, Expr::term("foo", Rc::clone(&interner)));
         let mut subword_regexes = RegexInternPool::default();
-        let regex = Regex::from_expr(expr, &arena, &mut subword_regexes).unwrap();
+        let regex = Regex::from_expr(expr, &arena, interner, &mut subword_regexes).unwrap();
         assert!(regex.check_ambiguities(&subword_regexes).is_ok());
         let dfa = DFA::from_regex(regex, &subword_regexes).unwrap();
         let foo = Inp::literal("foo");
@@ -1613,283 +1614,213 @@ mod tests {
     const TERMINALS: &[&str] = &["foo", "bar", "--baz", "--quux"];
     const NONTERMINALS: &[&str] = &["FILE", "DIRECTORY", "PATH"];
 
-    fn arb_literal(arena: Rc<RefCell<Vec<Expr>>>, inputs: Rc<Vec<Ustr>>) -> BoxedStrategy<ExprId> {
+    #[derive(Debug, Clone)]
+    enum TestExpr {
+        Literal(&'static str),
+        Nonterm(&'static str),
+        Opt(Box<TestExpr>),
+        Many1(Box<TestExpr>),
+        Seq(Vec<TestExpr>),
+        Alt(Vec<TestExpr>),
+    }
+
+    impl TestExpr {
+        fn build(&self, arena: &mut Vec<Expr>, interner: Rc<RefCell<Interner>>) -> ExprId {
+            match self {
+                Self::Literal(s) => alloc(arena, Expr::term(s, interner)),
+                Self::Nonterm(s) => alloc(arena, Expr::nontermref(s, interner)),
+                Self::Opt(child) => {
+                    let child = child.build(arena, interner);
+                    alloc(
+                        arena,
+                        Optional {
+                            child,
+                            span: Default::default(),
+                        },
+                    )
+                }
+                Self::Many1(child) => {
+                    let child = child.build(arena, interner);
+                    alloc(
+                        arena,
+                        Many1 {
+                            child,
+                            span: Default::default(),
+                        },
+                    )
+                }
+                Self::Seq(children) => {
+                    let children = children
+                        .iter()
+                        .map(|c| c.build(arena, Rc::clone(&interner)))
+                        .collect();
+                    alloc(
+                        arena,
+                        Sequence {
+                            children,
+                            span: HumanSpan::default(),
+                        },
+                    )
+                }
+                Self::Alt(children) => {
+                    let children = children
+                        .iter()
+                        .map(|c| c.build(arena, Rc::clone(&interner)))
+                        .collect();
+                    alloc(
+                        arena,
+                        Alternative {
+                            children,
+                            span: HumanSpan::default(),
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fn arb_literal(inputs: &'static [&'static str]) -> BoxedStrategy<TestExpr> {
         (0..inputs.len())
-            .prop_map(move |index| {
-                let e = Expr::term(&inputs[index]);
-                alloc(&mut *arena.borrow_mut(), e)
-            })
+            .prop_map(move |index| TestExpr::Literal(inputs[index]))
             .boxed()
     }
 
-    fn arb_nonterminal(
-        arena: Rc<RefCell<Vec<Expr>>>,
-        nonterminals: Rc<Vec<Ustr>>,
-    ) -> BoxedStrategy<ExprId> {
+    fn arb_nonterminal(nonterminals: &'static [&'static str]) -> BoxedStrategy<TestExpr> {
         (0..nonterminals.len())
-            .prop_map(move |index| {
-                let e = Expr::nontermref(&nonterminals[index]);
-                alloc(&mut *arena.borrow_mut(), e)
-            })
+            .prop_map(move |index| TestExpr::Nonterm(nonterminals[index]))
             .boxed()
     }
 
     fn arb_optional(
-        arena: Rc<RefCell<Vec<Expr>>>,
-        inputs: Rc<Vec<Ustr>>,
-        nonterminals: Rc<Vec<Ustr>>,
+        inputs: &'static [&'static str],
+        nonterminals: &'static [&'static str],
         remaining_depth: usize,
         max_width: usize,
-    ) -> BoxedStrategy<ExprId> {
-        arb_expr(
-            Rc::clone(&arena),
-            inputs,
-            nonterminals,
-            remaining_depth - 1,
-            max_width,
-        )
-        .prop_map(move |child| {
-            let e = Optional {
-                child,
-                span: Default::default(),
-            };
-            alloc(&mut *arena.borrow_mut(), e)
-        })
-        .boxed()
+    ) -> BoxedStrategy<TestExpr> {
+        arb_expr(inputs, nonterminals, remaining_depth - 1, max_width)
+            .prop_map(|child| TestExpr::Opt(Box::new(child)))
+            .boxed()
     }
 
     fn arb_many1(
-        arena: Rc<RefCell<Vec<Expr>>>,
-        inputs: Rc<Vec<Ustr>>,
-        nonterminals: Rc<Vec<Ustr>>,
+        inputs: &'static [&'static str],
+        nonterminals: &'static [&'static str],
         remaining_depth: usize,
         max_width: usize,
-    ) -> BoxedStrategy<ExprId> {
-        arb_expr(
-            Rc::clone(&arena),
-            inputs,
-            nonterminals,
-            remaining_depth - 1,
-            max_width,
-        )
-        .prop_map(move |child| {
-            let e = Many1 {
-                child,
-                span: Default::default(),
-            };
-            alloc(&mut *arena.borrow_mut(), e)
-        })
-        .boxed()
+    ) -> BoxedStrategy<TestExpr> {
+        arb_expr(inputs, nonterminals, remaining_depth - 1, max_width)
+            .prop_map(|child| TestExpr::Many1(Box::new(child)))
+            .boxed()
     }
 
     fn arb_sequence(
-        arena: Rc<RefCell<Vec<Expr>>>,
-        inputs: Rc<Vec<Ustr>>,
-        nonterminals: Rc<Vec<Ustr>>,
+        inputs: &'static [&'static str],
+        nonterminals: &'static [&'static str],
         remaining_depth: usize,
         max_width: usize,
-    ) -> BoxedStrategy<ExprId> {
+    ) -> BoxedStrategy<TestExpr> {
         (2..max_width)
             .prop_flat_map(move |width| {
-                let e = arb_expr(
-                    Rc::clone(&arena),
-                    inputs.clone(),
-                    nonterminals.clone(),
-                    remaining_depth - 1,
-                    max_width,
-                );
-                let a = Rc::clone(&arena);
-                prop::collection::vec(e, width).prop_map(move |children| {
-                    let e = Sequence {
-                        children,
-                        span: HumanSpan::default(),
-                    };
-                    alloc(&mut *a.borrow_mut(), e)
-                })
+                let e = arb_expr(inputs, nonterminals, remaining_depth - 1, max_width);
+                prop::collection::vec(e, width).prop_map(TestExpr::Seq)
             })
             .boxed()
     }
 
     fn arb_alternative(
-        arena: Rc<RefCell<Vec<Expr>>>,
-        inputs: Rc<Vec<Ustr>>,
-        nonterminals: Rc<Vec<Ustr>>,
+        inputs: &'static [&'static str],
+        nonterminals: &'static [&'static str],
         remaining_depth: usize,
         max_width: usize,
-    ) -> BoxedStrategy<ExprId> {
+    ) -> BoxedStrategy<TestExpr> {
         (2..max_width)
             .prop_flat_map(move |width| {
-                let e = arb_expr(
-                    Rc::clone(&arena),
-                    inputs.clone(),
-                    nonterminals.clone(),
-                    remaining_depth - 1,
-                    max_width,
-                );
-                let a = Rc::clone(&arena);
-                prop::collection::vec(e, width).prop_map(move |children| {
-                    let e = Alternative {
-                        children,
-                        span: HumanSpan::default(),
-                    };
-                    alloc(&mut *a.borrow_mut(), e)
-                })
+                let e = arb_expr(inputs, nonterminals, remaining_depth - 1, max_width);
+                prop::collection::vec(e, width).prop_map(TestExpr::Alt)
             })
             .boxed()
     }
 
     fn arb_expr(
-        arena: Rc<RefCell<Vec<Expr>>>,
-        inputs: Rc<Vec<Ustr>>,
-        nonterminals: Rc<Vec<Ustr>>,
+        inputs: &'static [&'static str],
+        nonterminals: &'static [&'static str],
         remaining_depth: usize,
         max_width: usize,
-    ) -> BoxedStrategy<ExprId> {
+    ) -> BoxedStrategy<TestExpr> {
         if remaining_depth <= 1 {
-            prop_oneof![
-                arb_literal(Rc::clone(&arena), Rc::clone(&inputs)),
-                arb_nonterminal(Rc::clone(&arena), nonterminals),
-            ]
-            .boxed()
+            prop_oneof![arb_literal(inputs), arb_nonterminal(nonterminals)].boxed()
         } else {
             prop_oneof![
-                arb_literal(Rc::clone(&arena), inputs.clone()),
-                arb_nonterminal(Rc::clone(&arena), nonterminals.clone()),
-                arb_optional(
-                    Rc::clone(&arena),
-                    inputs.clone(),
-                    nonterminals.clone(),
-                    remaining_depth,
-                    max_width
-                ),
-                arb_many1(
-                    Rc::clone(&arena),
-                    inputs.clone(),
-                    nonterminals.clone(),
-                    remaining_depth,
-                    max_width
-                ),
-                arb_sequence(
-                    Rc::clone(&arena),
-                    inputs.clone(),
-                    nonterminals.clone(),
-                    remaining_depth,
-                    max_width
-                ),
-                arb_alternative(
-                    Rc::clone(&arena),
-                    inputs,
-                    nonterminals,
-                    remaining_depth,
-                    max_width
-                ),
+                arb_literal(inputs),
+                arb_nonterminal(nonterminals),
+                arb_optional(inputs, nonterminals, remaining_depth, max_width),
+                arb_many1(inputs, nonterminals, remaining_depth, max_width),
+                arb_sequence(inputs, nonterminals, remaining_depth, max_width),
+                arb_alternative(inputs, nonterminals, remaining_depth, max_width),
             ]
             .boxed()
         }
     }
 
     fn do_arb_match(
-        arena: Rc<RefCell<Vec<Expr>>>,
-        expr: ExprId,
+        expr: &TestExpr,
         rng: &mut TestRng,
         max_width: usize,
-        output: &mut Vec<Ustr>,
+        output: &mut Vec<String>,
     ) {
-        match &arena.borrow()[expr] {
-            Terminal { term, .. } => output.push(*term),
-            Subword { root_id, .. } => {
-                let mut out: Vec<Ustr> = Default::default();
-                do_arb_match(Rc::clone(&arena), *root_id, rng, max_width, &mut out);
-                let joined = out.into_iter().join("");
-                output.push(ustr(&joined));
-            }
-            NontermRef { .. } => output.push(ustr("anything")),
-            Command { .. } => output.push(ustr("anything")),
-            Sequence { children, .. } => {
+        match expr {
+            TestExpr::Literal(term) => output.push((*term).to_owned()),
+            TestExpr::Nonterm(_) => output.push("anything".to_owned()),
+            TestExpr::Seq(children) => {
                 for subexpr in children {
-                    do_arb_match(Rc::clone(&arena), *subexpr, rng, max_width, output);
+                    do_arb_match(subexpr, rng, max_width, output);
                 }
             }
-            Alternative { children, .. } => {
+            TestExpr::Alt(children) => {
                 let chosen_branch = rng.next_u64().rem(children.len() as u64) as usize;
-                do_arb_match(
-                    Rc::clone(&arena),
-                    children[chosen_branch],
-                    rng,
-                    max_width,
-                    output,
-                );
+                do_arb_match(&children[chosen_branch], rng, max_width, output);
             }
-            Optional { child: subexpr, .. } => {
+            TestExpr::Opt(subexpr) => {
                 if rng.next_u64() % 2 == 0 {
-                    do_arb_match(Rc::clone(&arena), *subexpr, rng, max_width, output);
+                    do_arb_match(subexpr, rng, max_width, output);
                 }
             }
-            Many1 { child: subexpr, .. } => {
+            TestExpr::Many1(subexpr) => {
                 let n = rng.next_u64();
                 let chosen_len = n % (max_width as u64) + 1;
                 for _ in 0..chosen_len {
-                    do_arb_match(Rc::clone(&arena), *subexpr, rng, max_width, output);
+                    do_arb_match(subexpr, rng, max_width, output);
                 }
-            }
-            DistributiveDescription { child, descr, .. } => {
-                do_arb_match(Rc::clone(&arena), *child, rng, max_width, output);
-                output.push(ustr(&format!(r#""{descr}""#)));
-            }
-            Fallback { children, .. } => {
-                let chosen_branch =
-                    usize::try_from(rng.next_u64().rem(u64::try_from(children.len()).unwrap()))
-                        .unwrap();
-                do_arb_match(
-                    Rc::clone(&arena),
-                    children[chosen_branch],
-                    rng,
-                    max_width,
-                    output,
-                );
             }
         }
     }
 
-    fn arb_match(
-        arena: Rc<RefCell<Vec<Expr>>>,
-        e: ExprId,
-        mut rng: TestRng,
-        max_width: usize,
-    ) -> (ExprId, Rc<RefCell<Vec<Expr>>>, Vec<Ustr>) {
-        let mut output: Vec<Ustr> = Default::default();
-        do_arb_match(Rc::clone(&arena), e, &mut rng, max_width, &mut output);
-        (e, arena, output)
+    fn arb_match(e: TestExpr, mut rng: TestRng, max_width: usize) -> (TestExpr, Vec<String>) {
+        let mut output: Vec<String> = Default::default();
+        do_arb_match(&e, &mut rng, max_width, &mut output);
+        (e, output)
     }
 
     // Produce an arbitrary sequence matching `e`.
     fn arb_expr_match(
         remaining_depth: usize,
         max_width: usize,
-        inputs: Rc<Vec<Ustr>>,
-        nonterminals: Rc<Vec<Ustr>>,
-    ) -> BoxedStrategy<(ExprId, Rc<RefCell<Vec<Expr>>>, Vec<Ustr>)> {
-        let arena = Rc::new(RefCell::new(vec![]));
-        arb_expr(
-            Rc::clone(&arena),
-            inputs,
-            nonterminals,
-            remaining_depth,
-            max_width,
-        )
-        .prop_perturb(move |e, rng| arb_match(Rc::clone(&arena), e, rng, max_width))
-        .boxed()
+        inputs: &'static [&'static str],
+        nonterminals: &'static [&'static str],
+    ) -> BoxedStrategy<(TestExpr, Vec<String>)> {
+        arb_expr(inputs, nonterminals, remaining_depth, max_width)
+            .prop_perturb(move |e, rng| arb_match(e, rng, max_width))
+            .boxed()
     }
 
     proptest! {
         #[test]
-        fn accepts_arb_expr_input_from_regex((expr, arena, input) in arb_expr_match(3, 3, Rc::new(TERMINALS.iter().map(|s| ustr(s)).collect()), Rc::new(NONTERMINALS.iter().map(|s| ustr(s)).collect()))) {
-            //println!("{:?}", expr);
-            //println!("{:?}", arena);
-            //println!("{:?}", input);
+        fn accepts_arb_expr_input_from_regex((test_expr, input) in arb_expr_match(3, 3, TERMINALS, NONTERMINALS)) {
+            let mut arena: Vec<Expr> = Default::default();
+            let interner = Rc::new(RefCell::new(Interner::default()));
+            let expr = test_expr.build(&mut arena, Rc::clone(&interner));
             let mut subword_regexes = RegexInternPool::default();
-            let regex = Regex::from_expr(expr, &arena.borrow(), &mut subword_regexes).unwrap();
-            //dbg!(&regex.input_from_position);
+            let regex = Regex::from_expr(expr, &arena, interner, &mut subword_regexes).unwrap();
             prop_assume!(regex.check_ambiguities(&subword_regexes).is_ok());
             let dfa = DFA::from_regex_lenient(regex, &subword_regexes, DFAInternPool::default()).unwrap();
             prop_assume!(dfa.check_ambiguity_best_effort().is_ok());
@@ -1898,11 +1829,14 @@ mod tests {
         }
 
         #[test]
-        fn minimized_dfa_equivalent_to_input_one((expr, arena, input) in arb_expr_match(10, 3, Rc::new(TERMINALS.iter().map(|s| ustr(s)).collect()), Rc::new(NONTERMINALS.iter().map(|s| ustr(s)).collect()))) {
-            println!("{:?}", expr);
+        fn minimized_dfa_equivalent_to_input_one((test_expr, input) in arb_expr_match(10, 3, TERMINALS, NONTERMINALS)) {
+            println!("{:?}", test_expr);
             println!("{:?}", input);
+            let mut arena: Vec<Expr> = Default::default();
+            let interner = Rc::new(RefCell::new(Interner::default()));
+            let expr = test_expr.build(&mut arena, Rc::clone(&interner));
             let mut subword_regexes = RegexInternPool::default();
-            let regex = Regex::from_expr(expr, &arena.borrow(), &mut subword_regexes).unwrap();
+            let regex = Regex::from_expr(expr, &arena, interner, &mut subword_regexes).unwrap();
             prop_assume!(regex.check_ambiguities(&subword_regexes).is_ok());
             let dfa = DFA::from_regex_lenient(regex, &subword_regexes, DFAInternPool::default()).unwrap();
             prop_assume!(dfa.check_ambiguity_best_effort().is_ok());

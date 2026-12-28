@@ -12,7 +12,6 @@ use crate::{
         flatten_expr,
     },
 };
-use ustr::{Ustr, UstrMap, ustr};
 
 pub struct ValidGrammar {
     pub command: StrId,
@@ -161,7 +160,7 @@ fn collapse_subwords(arena: &mut Vec<Expr>, expr_id: ExprId) -> ExprId {
 fn do_distribute_descriptions(
     arena: &mut Vec<Expr>,
     expr_id: ExprId,
-    description: &mut Option<Ustr>,
+    description: &mut Option<StrId>,
 ) -> ExprId {
     match arena[expr_id].clone() {
         Expr::DistributiveDescription { child, descr, .. } => {
@@ -513,7 +512,6 @@ impl ValidGrammar {
                 defn.rhs_expr_id,
                 &mut grammar.arena,
                 shell,
-                Rc::clone(&grammar.interner),
                 &mut user_specs,
                 &builtin_specs,
                 &fallback_specs,
@@ -525,7 +523,6 @@ impl ValidGrammar {
             expr,
             &mut grammar.arena,
             shell,
-            Rc::clone(&grammar.interner),
             &mut user_specs,
             &builtin_specs,
             &fallback_specs,
@@ -538,11 +535,9 @@ impl ValidGrammar {
             .map(|(name, spec)| (*name, spec.span))
             .collect();
 
-        for nonterminal in get_nonterminals_resolution_order(
-            &grammar.arena,
-            &nonterminal_definitions,
-            Rc::clone(&grammar.interner),
-        )? {
+        for nonterminal in
+            get_nonterminals_resolution_order(&grammar.arena, &nonterminal_definitions)?
+        {
             let e = nonterminal_definitions
                 .get(&nonterminal)
                 .unwrap()
@@ -551,7 +546,6 @@ impl ValidGrammar {
                 &mut grammar.arena,
                 e,
                 &nonterminal_definitions,
-                Rc::clone(&grammar.interner),
                 &mut unused_nonterminals,
             );
             nonterminal_definitions
@@ -560,18 +554,12 @@ impl ValidGrammar {
                 .rhs_expr_id = new_e;
         }
 
-        check_subword_spaces(
-            &grammar.arena,
-            expr,
-            &nonterminal_definitions,
-            Rc::clone(&grammar.interner),
-        )?;
+        check_subword_spaces(&grammar.arena, expr, &nonterminal_definitions)?;
 
         let expr = resolve_nonterminals(
             &mut grammar.arena,
             expr,
             &nonterminal_definitions,
-            Rc::clone(&grammar.interner),
             &mut unused_nonterminals,
         );
 
@@ -582,8 +570,7 @@ impl ValidGrammar {
 
         // Whatever nonterminals remained in the expression tree after nonterminal expansion,
         // they're undefined.
-        let undefined_nonterminals =
-            get_nonterm_refs(&grammar.arena, expr, Rc::clone(&grammar.interner));
+        let undefined_nonterminals = get_nonterm_refs(&grammar.arena, expr);
 
         let g = ValidGrammar {
             arena: grammar.arena,
@@ -636,17 +623,9 @@ fn check_subword_spaces(
     arena: &[Expr],
     expr_id: ExprId,
     nonterms: &StrIdMap<NontermDefn>,
-    interner: Rc<RefCell<Interner>>,
 ) -> Result<()> {
     let mut nonterm_expn_trace: Vec<HumanSpan> = Default::default();
-    do_check_subword_spaces(
-        arena,
-        expr_id,
-        nonterms,
-        interner,
-        &mut nonterm_expn_trace,
-        false,
-    )
+    do_check_subword_spaces(arena, expr_id, nonterms, &mut nonterm_expn_trace, false)
 }
 
 // Disallows spaces in subword expressions, e.g.
@@ -659,7 +638,6 @@ fn do_check_subword_spaces(
     arena: &[Expr],
     expr_id: ExprId,
     nonterms: &StrIdMap<NontermDefn>,
-    interner: Rc<RefCell<Interner>>,
     nonterm_expn_trace: &mut Vec<HumanSpan>,
     within_subword: bool,
 ) -> Result<()> {
@@ -670,7 +648,6 @@ fn do_check_subword_spaces(
                     arena,
                     *child,
                     nonterms,
-                    Rc::clone(&interner),
                     nonterm_expn_trace,
                     within_subword,
                 )?;
@@ -704,7 +681,6 @@ fn do_check_subword_spaces(
                     arena,
                     *child,
                     nonterms,
-                    Rc::clone(&interner),
                     nonterm_expn_trace,
                     within_subword,
                 )?;
@@ -713,11 +689,7 @@ fn do_check_subword_spaces(
         }
         Expr::Terminal { .. } => Ok(()),
         Expr::NontermRef { nonterm, span, .. } => {
-            // Temporary Stage 2 shim until Expr::NontermRef uses StrId
-            let Some(nonterm_id) = interner.borrow().get(nonterm.as_str()) else {
-                return Ok(());
-            };
-            let Some(expn) = nonterms.get(&nonterm_id) else {
+            let Some(expn) = nonterms.get(nonterm) else {
                 return Ok(());
             };
             nonterm_expn_trace.push(*span);
@@ -725,7 +697,6 @@ fn do_check_subword_spaces(
                 arena,
                 expn.rhs_expr_id,
                 nonterms,
-                interner,
                 nonterm_expn_trace,
                 within_subword,
             )?;
@@ -734,7 +705,7 @@ fn do_check_subword_spaces(
         }
         Expr::Command { .. } => Ok(()),
         Expr::Subword { root_id: child, .. } => {
-            do_check_subword_spaces(arena, *child, nonterms, interner, nonterm_expn_trace, true)
+            do_check_subword_spaces(arena, *child, nonterms, nonterm_expn_trace, true)
         }
         Expr::Alternative { children, .. } => {
             for child in children {
@@ -742,7 +713,6 @@ fn do_check_subword_spaces(
                     arena,
                     *child,
                     nonterms,
-                    Rc::clone(&interner),
                     nonterm_expn_trace,
                     within_subword,
                 )?;
@@ -755,29 +725,18 @@ fn do_check_subword_spaces(
                     arena,
                     *child,
                     nonterms,
-                    Rc::clone(&interner),
                     nonterm_expn_trace,
                     within_subword,
                 )?;
             }
             Ok(())
         }
-        Expr::Optional { child, .. } => do_check_subword_spaces(
-            arena,
-            *child,
-            nonterms,
-            interner,
-            nonterm_expn_trace,
-            within_subword,
-        ),
-        Expr::Many1 { child, .. } => do_check_subword_spaces(
-            arena,
-            *child,
-            nonterms,
-            interner,
-            nonterm_expn_trace,
-            within_subword,
-        ),
+        Expr::Optional { child, .. } => {
+            do_check_subword_spaces(arena, *child, nonterms, nonterm_expn_trace, within_subword)
+        }
+        Expr::Many1 { child, .. } => {
+            do_check_subword_spaces(arena, *child, nonterms, nonterm_expn_trace, within_subword)
+        }
         Expr::DistributiveDescription { .. } => {
             unreachable!("wrong compilation phases order")
         }
@@ -788,7 +747,6 @@ fn specialize_nonterminals(
     expr_id: ExprId,
     expr_arena: &mut Vec<Expr>,
     shell: Shell,
-    interner: Rc<RefCell<Interner>>,
     user_specs: &mut StrIdMap<UserSpec>,
     builtin_specs: &StrIdMap<BuiltinSpec>,
     fallback_specs: &StrIdMap<(StrId, HumanSpan)>,
@@ -801,27 +759,17 @@ fn specialize_nonterminals(
             fallback,
             span,
         } => {
-            // Temporary Stage 2 shim until Expr uses StrId
-            let (cmd, zsh_compadd) = {
-                let interner = interner.borrow();
-                let Some(nonterm_id) = interner.get(nonterm.as_str()) else {
-                    return expr_id;
-                };
-                unused_nonterminals.remove(&nonterm_id);
+            unused_nonterminals.remove(&nonterm);
 
-                let (cmd, zsh_compadd) = if let Some(ref mut spec) = user_specs.get_mut(&nonterm_id)
-                {
-                    spec.used = true;
-                    (spec.cmd, true)
-                } else if let Some(BuiltinSpec { cmd }) = builtin_specs.get(&nonterm_id) {
-                    (*cmd, true)
-                } else if let Some((cmd, _)) = fallback_specs.get(&nonterm_id) {
-                    (*cmd, false)
-                } else {
-                    return expr_id;
-                };
-
-                (ustr(interner.lookup(cmd)), zsh_compadd)
+            let (cmd, zsh_compadd) = if let Some(ref mut spec) = user_specs.get_mut(&nonterm) {
+                spec.used = true;
+                (spec.cmd, true)
+            } else if let Some(BuiltinSpec { cmd }) = builtin_specs.get(&nonterm) {
+                (*cmd, true)
+            } else if let Some((cmd, _)) = fallback_specs.get(&nonterm) {
+                (*cmd, false)
+            } else {
+                return expr_id;
             };
 
             let new_node = match shell {
@@ -862,7 +810,6 @@ fn specialize_nonterminals(
                 child,
                 expr_arena,
                 shell,
-                interner,
                 user_specs,
                 builtin_specs,
                 fallback_specs,
@@ -889,7 +836,6 @@ fn specialize_nonterminals(
                         *child,
                         expr_arena,
                         shell,
-                        Rc::clone(&interner),
                         user_specs,
                         builtin_specs,
                         fallback_specs,
@@ -918,7 +864,6 @@ fn specialize_nonterminals(
                         *child,
                         expr_arena,
                         shell,
-                        Rc::clone(&interner),
                         user_specs,
                         builtin_specs,
                         fallback_specs,
@@ -944,7 +889,6 @@ fn specialize_nonterminals(
                 child,
                 expr_arena,
                 shell,
-                interner,
                 user_specs,
                 builtin_specs,
                 fallback_specs,
@@ -967,7 +911,6 @@ fn specialize_nonterminals(
                 child,
                 expr_arena,
                 shell,
-                interner,
                 user_specs,
                 builtin_specs,
                 fallback_specs,
@@ -994,7 +937,6 @@ fn specialize_nonterminals(
                         *child,
                         expr_arena,
                         shell,
-                        Rc::clone(&interner),
                         user_specs,
                         builtin_specs,
                         fallback_specs,
@@ -1022,7 +964,6 @@ fn resolve_nonterminals(
     arena: &mut Vec<Expr>,
     expr_id: ExprId,
     vars: &StrIdMap<NontermDefn>,
-    interner: Rc<RefCell<Interner>>,
     unused_nonterminals: &mut StrIdMap<HumanSpan>,
 ) -> ExprId {
     match arena[expr_id].clone() {
@@ -1032,7 +973,7 @@ fn resolve_nonterminals(
             fallback,
             span,
         } => {
-            let new_child = resolve_nonterminals(arena, child, vars, interner, unused_nonterminals);
+            let new_child = resolve_nonterminals(arena, child, vars, unused_nonterminals);
             if child == new_child {
                 expr_id
             } else {
@@ -1046,31 +987,17 @@ fn resolve_nonterminals(
                 )
             }
         }
-        Expr::NontermRef { nonterm: name, .. } => {
-            // Temporary Stage 2 shim until Expr::NontermRef uses StrId
-            let Some(name_id) = interner.borrow().get(name.as_str()) else {
-                return expr_id;
-            };
-            match vars.get(&name_id) {
-                Some(replacement) => {
-                    unused_nonterminals.remove(&name_id);
-                    replacement.rhs_expr_id
-                }
-                None => expr_id,
+        Expr::NontermRef { nonterm: name, .. } => match vars.get(&name) {
+            Some(replacement) => {
+                unused_nonterminals.remove(&name);
+                replacement.rhs_expr_id
             }
-        }
+            None => expr_id,
+        },
         Expr::Sequence { children, span } => {
             let new_children: Vec<ExprId> = children
                 .iter()
-                .map(|child| {
-                    resolve_nonterminals(
-                        arena,
-                        *child,
-                        vars,
-                        Rc::clone(&interner),
-                        unused_nonterminals,
-                    )
-                })
+                .map(|child| resolve_nonterminals(arena, *child, vars, unused_nonterminals))
                 .collect();
 
             if children == new_children {
@@ -1088,15 +1015,7 @@ fn resolve_nonterminals(
         Expr::Alternative { children, span } => {
             let new_children: Vec<ExprId> = children
                 .iter()
-                .map(|child| {
-                    resolve_nonterminals(
-                        arena,
-                        *child,
-                        vars,
-                        Rc::clone(&interner),
-                        unused_nonterminals,
-                    )
-                })
+                .map(|child| resolve_nonterminals(arena, *child, vars, unused_nonterminals))
                 .collect();
 
             if children == new_children {
@@ -1112,7 +1031,7 @@ fn resolve_nonterminals(
             }
         }
         Expr::Optional { child, span } => {
-            let new_child = resolve_nonterminals(arena, child, vars, interner, unused_nonterminals);
+            let new_child = resolve_nonterminals(arena, child, vars, unused_nonterminals);
             if child == new_child {
                 expr_id
             } else {
@@ -1126,7 +1045,7 @@ fn resolve_nonterminals(
             }
         }
         Expr::Many1 { child, span } => {
-            let new_child = resolve_nonterminals(arena, child, vars, interner, unused_nonterminals);
+            let new_child = resolve_nonterminals(arena, child, vars, unused_nonterminals);
             if child == new_child {
                 expr_id
             } else {
@@ -1145,15 +1064,7 @@ fn resolve_nonterminals(
         Expr::Fallback { children, span } => {
             let new_children: Vec<ExprId> = children
                 .iter()
-                .map(|child| {
-                    resolve_nonterminals(
-                        arena,
-                        *child,
-                        vars,
-                        Rc::clone(&interner),
-                        unused_nonterminals,
-                    )
-                })
+                .map(|child| resolve_nonterminals(arena, *child, vars, unused_nonterminals))
                 .collect();
 
             if children == new_children {
@@ -1171,7 +1082,7 @@ fn resolve_nonterminals(
     }
 }
 
-fn do_get_nonterm_refs(arena: &[Expr], expr_id: ExprId, refs: &mut UstrMap<HumanSpan>) {
+fn do_get_nonterm_refs(arena: &[Expr], expr_id: ExprId, refs: &mut StrIdMap<HumanSpan>) {
     match &arena[expr_id] {
         Expr::Terminal { .. } | Expr::Command { .. } => {}
         Expr::Subword {
@@ -1207,18 +1118,10 @@ fn do_get_nonterm_refs(arena: &[Expr], expr_id: ExprId, refs: &mut UstrMap<Human
     }
 }
 
-fn get_nonterm_refs(
-    arena: &[Expr],
-    expr_id: ExprId,
-    interner: Rc<RefCell<Interner>>,
-) -> StrIdMap<HumanSpan> {
-    let mut raw: UstrMap<HumanSpan> = Default::default();
-    do_get_nonterm_refs(arena, expr_id, &mut raw);
-    // Temporary Stage 2 shim until Expr::NontermRef uses StrId
-    let mut interner = interner.borrow_mut();
-    raw.into_iter()
-        .map(|(name, span)| (interner.intern(name.as_str()), span))
-        .collect()
+fn get_nonterm_refs(arena: &[Expr], expr_id: ExprId) -> StrIdMap<HumanSpan> {
+    let mut refs: StrIdMap<HumanSpan> = Default::default();
+    do_get_nonterm_refs(arena, expr_id, &mut refs);
+    refs
 }
 
 fn get_not_depended_on_nonterminals(dependency_graph: &StrIdMap<StrIdMap<HumanSpan>>) -> StrIdSet {
@@ -1274,7 +1177,6 @@ fn traverse_nonterminal_dependencies_dfs(
 fn get_nonterminals_resolution_order(
     arena: &[Expr],
     nonterminal_definitions: &StrIdMap<NontermDefn>,
-    interner: Rc<RefCell<Interner>>,
 ) -> Result<Vec<StrId>> {
     if nonterminal_definitions.is_empty() {
         return Ok(Vec::default());
@@ -1282,7 +1184,7 @@ fn get_nonterminals_resolution_order(
 
     let mut dependency_graph: StrIdMap<StrIdMap<HumanSpan>> = Default::default();
     for (varname, defn) in nonterminal_definitions {
-        let mut refs = get_nonterm_refs(arena, defn.rhs_expr_id, Rc::clone(&interner));
+        let mut refs = get_nonterm_refs(arena, defn.rhs_expr_id);
         refs.retain(|var, _| nonterminal_definitions.contains_key(var));
         dependency_graph.insert(*varname, refs);
     }
@@ -1402,9 +1304,9 @@ pub mod tests {
             let mut interner = interner.borrow_mut();
             (interner.intern("FOO"), interner.intern("BAR"))
         };
-        let foo_expr = Expr::nontermref("BAR");
+        let foo_expr = Expr::nontermref("BAR", Rc::clone(&interner));
         let foo_id = alloc(&mut arena, foo_expr);
-        let bar_expr = Expr::nontermref("FOO");
+        let bar_expr = Expr::nontermref("FOO", Rc::clone(&interner));
         let bar_id = alloc(&mut arena, bar_expr);
         let nonterminal_definitions = StrIdMap::from_iter([
             (
@@ -1427,7 +1329,7 @@ pub mod tests {
             ),
         ]);
         assert!(matches!(
-            get_nonterminals_resolution_order(&arena, &nonterminal_definitions, interner),
+            get_nonterminals_resolution_order(&arena, &nonterminal_definitions),
             Err(Error::NonterminalDefinitionsCycle(_))
         ));
     }
@@ -1440,9 +1342,9 @@ pub mod tests {
             let mut interner = interner.borrow_mut();
             (interner.intern("FOO"), interner.intern("BAR"))
         };
-        let foo_expr = Expr::nontermref("BAR");
+        let foo_expr = Expr::nontermref("BAR", Rc::clone(&interner));
         let foo_id = alloc(&mut arena, foo_expr);
-        let bar_expr = Expr::nontermref("BAR");
+        let bar_expr = Expr::nontermref("BAR", Rc::clone(&interner));
         let bar_id = alloc(&mut arena, bar_expr);
         let nonterminal_definitions = StrIdMap::from_iter([
             (
@@ -1465,7 +1367,7 @@ pub mod tests {
             ),
         ]);
         assert!(matches!(
-            &get_nonterminals_resolution_order(&arena, &nonterminal_definitions, interner),
+            &get_nonterminals_resolution_order(&arena, &nonterminal_definitions),
             Err(Error::NonterminalDefinitionsCycle(_))
         ));
     }
@@ -1482,9 +1384,9 @@ pub mod tests {
                 interner.intern("OPTION"),
             )
         };
-        let always_id = alloc(&mut arena, Expr::term("always"));
-        let never_id = alloc(&mut arena, Expr::term("never"));
-        let auto_id = alloc(&mut arena, Expr::term("auto"));
+        let always_id = alloc(&mut arena, Expr::term("always", Rc::clone(&interner)));
+        let never_id = alloc(&mut arena, Expr::term("never", Rc::clone(&interner)));
+        let auto_id = alloc(&mut arena, Expr::term("auto", Rc::clone(&interner)));
         let when_id = alloc(
             &mut arena,
             Alternative {
@@ -1492,9 +1394,9 @@ pub mod tests {
                 span: Default::default(),
             },
         );
-        let foo_id = alloc(&mut arena, Expr::nontermref("WHEN"));
-        let color_id = alloc(&mut arena, Expr::term("--color"));
-        let option_foo_ref_id = alloc(&mut arena, Expr::nontermref("FOO"));
+        let foo_id = alloc(&mut arena, Expr::nontermref("WHEN", Rc::clone(&interner)));
+        let color_id = alloc(&mut arena, Expr::term("--color", Rc::clone(&interner)));
+        let option_foo_ref_id = alloc(&mut arena, Expr::nontermref("FOO", Rc::clone(&interner)));
         let option_id = alloc(
             &mut arena,
             Sequence {
@@ -1532,8 +1434,7 @@ pub mod tests {
             ),
         ]);
         assert_eq!(
-            get_nonterminals_resolution_order(&arena, &nonterminal_definitions, interner)
-                .unwrap(),
+            get_nonterminals_resolution_order(&arena, &nonterminal_definitions).unwrap(),
             vec![foo, option]
         );
     }
@@ -1572,7 +1473,10 @@ ls <FILE>;
             _ => panic!("Expected CallVariant"),
         };
         assert_eq!(g.interner.borrow().lookup(*head), "ls");
-        let expected_expr1_id = alloc(&mut g.arena, Expr::nontermref("FILE"));
+        let expected_expr1_id = alloc(
+            &mut g.arena,
+            Expr::nontermref("FILE", Rc::clone(&g.interner)),
+        );
         assert!(teq(*expr_id, expected_expr1_id, &g.arena));
 
         let (symbol, shell, expr_id) = match &g.statements[1] {
@@ -1592,7 +1496,7 @@ ls <FILE>;
         let expected_expr2_id = alloc(
             &mut g.arena,
             Command {
-                cmd: ustr(r#"compgen -A file "$1""#),
+                cmd: g.interner.borrow_mut().intern(r#"compgen -A file "$1""#),
                 zsh_compadd: false,
                 fallback: 0,
                 span: HumanSpan::default(),
@@ -1617,7 +1521,10 @@ ls <FILE>;
         let expected_expr3_id = alloc(
             &mut g.arena,
             Command {
-                cmd: ustr(r#"__fish_complete_path "$1""#),
+                cmd: g
+                    .interner
+                    .borrow_mut()
+                    .intern(r#"__fish_complete_path "$1""#),
                 zsh_compadd: false,
                 fallback: 0,
                 span: HumanSpan::default(),
@@ -1632,16 +1539,21 @@ ls <FILE>;
     fn distributes_descriptions() {
         const INPUT: &str = r#"mygrep (--color=<WHEN> | --color <WHEN>) "use markers to highlight the matching strings""#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, e) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, e) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
         let distributed_id = distribute_descriptions(&mut arena, e);
 
-        let mygrep_id = alloc(&mut arena, Expr::term("mygrep"));
+        let mygrep_id = alloc(&mut arena, Expr::term("mygrep", Rc::clone(&interner)));
         let color_eq_id = alloc(
             &mut arena,
-            Expr::term_descr("--color=", "use markers to highlight the matching strings"),
+            Expr::term_descr(
+                "--color=",
+                "use markers to highlight the matching strings",
+                Rc::clone(&interner),
+            ),
         );
-        let when_id1 = alloc(&mut arena, Expr::nontermref("WHEN"));
+        let when_id1 = alloc(&mut arena, Expr::nontermref("WHEN", Rc::clone(&interner)));
         let subword_seq_id = alloc(
             &mut arena,
             Sequence {
@@ -1653,9 +1565,13 @@ ls <FILE>;
 
         let color_id = alloc(
             &mut arena,
-            Expr::term_descr("--color", "use markers to highlight the matching strings"),
+            Expr::term_descr(
+                "--color",
+                "use markers to highlight the matching strings",
+                Rc::clone(&interner),
+            ),
         );
-        let when_id2 = alloc(&mut arena, Expr::nontermref("WHEN"));
+        let when_id2 = alloc(&mut arena, Expr::nontermref("WHEN", Rc::clone(&interner)));
         let seq2_id = alloc(
             &mut arena,
             Sequence {
@@ -1686,12 +1602,13 @@ ls <FILE>;
     fn spends_distributed_description() {
         const INPUT: &str = r#"mygrep --help | (--color=<WHEN> | --color <WHEN>) "use markers to highlight the matching strings""#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, e) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, e) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
         let distributed_id = distribute_descriptions(&mut arena, e);
 
-        let mygrep_id = alloc(&mut arena, Expr::term("mygrep"));
-        let help_id = alloc(&mut arena, Expr::term("--help"));
+        let mygrep_id = alloc(&mut arena, Expr::term("mygrep", Rc::clone(&interner)));
+        let help_id = alloc(&mut arena, Expr::term("--help", Rc::clone(&interner)));
         let seq1_id = alloc(
             &mut arena,
             Sequence {
@@ -1702,9 +1619,13 @@ ls <FILE>;
 
         let color_eq_id = alloc(
             &mut arena,
-            Expr::term_descr("--color=", "use markers to highlight the matching strings"),
+            Expr::term_descr(
+                "--color=",
+                "use markers to highlight the matching strings",
+                Rc::clone(&interner),
+            ),
         );
-        let when_id1 = alloc(&mut arena, Expr::nontermref("WHEN"));
+        let when_id1 = alloc(&mut arena, Expr::nontermref("WHEN", Rc::clone(&interner)));
         let subword_seq_id = alloc(
             &mut arena,
             Sequence {
@@ -1716,9 +1637,13 @@ ls <FILE>;
 
         let color_id = alloc(
             &mut arena,
-            Expr::term_descr("--color", "use markers to highlight the matching strings"),
+            Expr::term_descr(
+                "--color",
+                "use markers to highlight the matching strings",
+                Rc::clone(&interner),
+            ),
         );
-        let when_id2 = alloc(&mut arena, Expr::nontermref("WHEN"));
+        let when_id2 = alloc(&mut arena, Expr::nontermref("WHEN", Rc::clone(&interner)));
         let seq2_id = alloc(
             &mut arena,
             Sequence {
@@ -1750,18 +1675,23 @@ ls <FILE>;
     fn spends_distributed_description2() {
         const INPUT: &str = r#"mygrep (--help | (--color=<WHEN> | --color <WHEN>) "use markers to highlight the matching strings")"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, e) = expr(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, e) = expr(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
         let distributed_id = distribute_descriptions(&mut arena, e);
 
-        let mygrep_id = alloc(&mut arena, Expr::term("mygrep"));
-        let help_id = alloc(&mut arena, Expr::term("--help"));
+        let mygrep_id = alloc(&mut arena, Expr::term("mygrep", Rc::clone(&interner)));
+        let help_id = alloc(&mut arena, Expr::term("--help", Rc::clone(&interner)));
 
         let color_eq_id = alloc(
             &mut arena,
-            Expr::term_descr("--color=", "use markers to highlight the matching strings"),
+            Expr::term_descr(
+                "--color=",
+                "use markers to highlight the matching strings",
+                Rc::clone(&interner),
+            ),
         );
-        let when_id1 = alloc(&mut arena, Expr::nontermref("WHEN"));
+        let when_id1 = alloc(&mut arena, Expr::nontermref("WHEN", Rc::clone(&interner)));
         let subword_seq_id = alloc(
             &mut arena,
             Sequence {
@@ -1773,9 +1703,13 @@ ls <FILE>;
 
         let color_id = alloc(
             &mut arena,
-            Expr::term_descr("--color", "use markers to highlight the matching strings"),
+            Expr::term_descr(
+                "--color",
+                "use markers to highlight the matching strings",
+                Rc::clone(&interner),
+            ),
         );
-        let when_id2 = alloc(&mut arena, Expr::nontermref("WHEN"));
+        let when_id2 = alloc(&mut arena, Expr::nontermref("WHEN", Rc::clone(&interner)));
         let seq2_id = alloc(
             &mut arena,
             Sequence {
