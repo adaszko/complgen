@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
  * Fix DFA minimization merging inequivalent states in rare cases
 
+### Changed
+
+ * Faster DFA minimization
+
 ## 0.11.0
 ### Changed
 

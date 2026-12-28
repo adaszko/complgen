@@ -2,7 +2,7 @@ use hashbrown::{HashMap, HashSet};
 use indexmap::{IndexMap, IndexSet};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::{cmp::Ordering, collections::BTreeSet, hash::Hash, io::Write, rc::Rc};
+use std::{collections::BTreeSet, hash::Hash, io::Write, rc::Rc};
 
 use roaring::{MultiOps, RoaringBitmap};
 
@@ -242,6 +242,7 @@ impl InpInternPool {
         self.store.get_index_of(inp).map(|i| InpId(i as _))
     }
 
+    #[cfg(test)]
     fn ids(&self) -> impl Iterator<Item = InpId> {
         (0..self.store.len()).map(|i| InpId(i as _))
     }
@@ -372,58 +373,6 @@ fn dfa_from_regex(
     Ok(result)
 }
 
-struct HashableRoaringBitmap(Rc<RoaringBitmap>);
-
-impl PartialEq for HashableRoaringBitmap {
-    fn eq(&self, other: &Self) -> bool {
-        if self.0.len() != other.0.len() {
-            return false;
-        }
-        self.0
-            .iter()
-            .zip(other.0.iter())
-            .all(|(left, right)| left == right)
-    }
-}
-
-impl Eq for HashableRoaringBitmap {}
-
-impl std::hash::Hash for HashableRoaringBitmap {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        for elem in self.0.iter() {
-            elem.hash(state);
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
-struct SetId(usize);
-
-#[derive(Default)]
-struct SetInternPool {
-    pool: Vec<Rc<RoaringBitmap>>,
-    id_from_set: HashMap<HashableRoaringBitmap, usize>,
-}
-
-impl SetInternPool {
-    fn intern(&mut self, set: RoaringBitmap) -> SetId {
-        let rc = Rc::new(set);
-        let id = *self
-            .id_from_set
-            .entry(HashableRoaringBitmap(Rc::clone(&rc)))
-            .or_insert_with(|| {
-                let id = self.pool.len();
-                self.pool.push(rc);
-                id
-            });
-        SetId(id)
-    }
-
-    fn lookup(&self, id: SetId) -> Option<Rc<RoaringBitmap>> {
-        self.pool.get(id.0).cloned()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Transition {
     from: StateId,
@@ -552,149 +501,210 @@ fn hashmap_transitions_from_vec(
     result
 }
 
-fn find_bounds(
-    transitions: &[Transition],
-    group_min: u32,
-    group_max: u32,
-) -> Option<&[Transition]> {
-    let inbetween_index = match transitions.binary_search_by(|transition| {
-        if transition.to < group_min {
-            return Ordering::Less;
+// Transitions grouped by the state they lead to.
+struct IncomingTransitions {
+    // Transitions to `state` are at `offsets[state]..offsets[state + 1]`
+    offsets: Vec<usize>,
+    transitions: Vec<(InpId, StateId)>,
+}
+
+impl IncomingTransitions {
+    fn new(dfa: &DFA, num_states: usize) -> Self {
+        let mut offsets = vec![0; num_states + 1];
+        for (_, _, to) in dfa.iter_transitions() {
+            offsets[to as usize + 1] += 1;
         }
-        if transition.to > group_max {
-            return Ordering::Greater;
+        for i in 0..num_states {
+            offsets[i + 1] += offsets[i];
         }
-        Ordering::Equal
-    }) {
-        Ok(index) => index,
-        Err(_) => return None,
+
+        let mut unfilled = offsets.clone();
+        let mut transitions = vec![(InpId(0), DEAD_STATE_ID); offsets[num_states]];
+        for (from, input, to) in dfa.iter_transitions() {
+            let index = &mut unfilled[to as usize];
+            transitions[*index] = (input, from);
+            *index += 1;
+        }
+
+        Self {
+            offsets,
+            transitions,
+        }
+    }
+
+    fn to_state(&self, state: StateId) -> &[(InpId, StateId)] {
+        let state = state as usize;
+        &self.transitions[self.offsets[state]..self.offsets[state + 1]]
+    }
+}
+
+// A range of `Partition::states`.  Marked states come first.
+struct Block {
+    start: usize,
+    end: usize,
+    num_marked: usize,
+}
+
+// States divided into disjoint blocks.  Splitting a block takes time proportional to the number of
+// marked states, regardless of the number of blocks.
+struct Partition {
+    states: Vec<StateId>,
+    index_from_state: Vec<usize>,
+    block_from_state: Vec<usize>,
+    blocks: Vec<Block>,
+}
+
+impl Partition {
+    fn new(num_states: usize) -> Self {
+        Self {
+            states: Default::default(),
+            index_from_state: vec![usize::MAX; num_states],
+            block_from_state: vec![usize::MAX; num_states],
+            blocks: Default::default(),
+        }
+    }
+
+    fn add_block(&mut self, states: impl Iterator<Item = StateId>) {
+        let start = self.states.len();
+        for state in states {
+            self.index_from_state[state as usize] = self.states.len();
+            self.block_from_state[state as usize] = self.blocks.len();
+            self.states.push(state);
+        }
+        let end = self.states.len();
+        if start < end {
+            self.blocks.push(Block {
+                start,
+                end,
+                num_marked: 0,
+            });
+        }
+    }
+
+    fn block_states(&self, block_id: usize) -> &[StateId] {
+        let block = &self.blocks[block_id];
+        &self.states[block.start..block.end]
+    }
+
+    // Returns the block of `state` if it's the first state marked there.
+    fn mark(&mut self, state: StateId) -> Option<usize> {
+        let block_id = self.block_from_state[state as usize];
+        let block = &mut self.blocks[block_id];
+        let index = self.index_from_state[state as usize];
+        let first_unmarked = block.start + block.num_marked;
+        if index < first_unmarked {
+            // Already marked
+            return None;
+        }
+        block.num_marked += 1;
+        let is_first = block.num_marked == 1;
+
+        self.states.swap(index, first_unmarked);
+        self.index_from_state[self.states[index] as usize] = index;
+        self.index_from_state[state as usize] = first_unmarked;
+
+        is_first.then_some(block_id)
+    }
+
+    // Separates marked states from the unmarked ones, unmarking them.  The smaller part becomes a
+    // new block, which gets returned.  Returns `None` if all states were marked.
+    fn split(&mut self, block_id: usize) -> Option<usize> {
+        let new_block_id = self.blocks.len();
+        let block = &mut self.blocks[block_id];
+        let middle = block.start + std::mem::take(&mut block.num_marked);
+        if middle == block.end {
+            return None;
+        }
+
+        let (start, end) = if middle - block.start <= block.end - middle {
+            (std::mem::replace(&mut block.start, middle), middle)
+        } else {
+            (middle, std::mem::replace(&mut block.end, middle))
+        };
+        for state in &self.states[start..end] {
+            self.block_from_state[*state as usize] = new_block_id;
+        }
+        self.blocks.push(Block {
+            start,
+            end,
+            num_marked: 0,
+        });
+        Some(new_block_id)
+    }
+}
+
+// Divides states into blocks of equivalent ones.
+fn partition_states(dfa: &DFA) -> Partition {
+    let states = {
+        let mut states = dfa.accepting_states.clone();
+        states.insert(dfa.starting_state);
+        for (from, _, to) in dfa.iter_transitions() {
+            states.insert(from);
+            states.insert(to);
+        }
+        states
     };
-    let lower_bound = {
-        let mut lower_bound = inbetween_index;
-        while lower_bound > 0 && transitions[lower_bound - 1].to >= group_min {
-            lower_bound -= 1;
+    let num_states = states.max().unwrap() as usize + 1;
+
+    let mut partition = Partition::new(num_states);
+    partition.add_block(dfa.accepting_states.iter());
+    partition.add_block((&states - &dfa.accepting_states).iter());
+
+    // Transitions to the dead state are left out.  That's correct only because *all* the initial
+    // blocks are on the worklist, as opposed to all but the largest one.
+    let incoming_transitions = IncomingTransitions::new(dfa, num_states);
+    let mut worklist: Vec<usize> = (0..partition.blocks.len()).collect();
+    let mut transitions_to_block: Vec<(InpId, StateId)> = Default::default();
+    let mut marked_blocks: Vec<usize> = Default::default();
+    while let Some(block_id) = worklist.pop() {
+        // Collected upfront because the block itself might get split below
+        transitions_to_block.clear();
+        for state in partition.block_states(block_id) {
+            transitions_to_block.extend_from_slice(incoming_transitions.to_state(*state));
         }
-        lower_bound
-    };
-    let upper_bound = {
-        let mut upper_bound = inbetween_index;
-        while upper_bound < transitions.len() - 1 && transitions[upper_bound + 1].to <= group_max {
-            upper_bound += 1;
+        transitions_to_block.sort_unstable_by_key(|(input, from)| (input.0, *from));
+
+        for same_input in transitions_to_block.chunk_by(|left, right| left.0 == right.0) {
+            for (_, from) in same_input {
+                marked_blocks.extend(partition.mark(*from));
+            }
+            for marked_block_id in marked_blocks.drain(..) {
+                // If the block being split is on the worklist, both of its parts need to be there.
+                // Otherwise, the smaller one suffices.  Adding the new block covers both cases.
+                worklist.extend(partition.split(marked_block_id));
+            }
         }
-        upper_bound
-    };
-    Some(&transitions[lower_bound..=upper_bound])
+    }
+
+    partition
 }
 
 // Hopcroft's DFA minimization algorithm.
 // References:
 //  * The Dragon Book: Minimizing the Number of states of a DFA
 //  * Engineering a Compiler, 3rd ed, 2.4.4 DFA to Minimal DFA
-//  * https://github.com/BurntSushi/regex-automata/blob/c61a6d0f19b013dc832755375709023dfb9d5a8f/src/dfa/minimize.rs#L87
+//  * Valmari, Lehtinen: Efficient Minimization of DFAs with Partial Transition Functions
 fn do_minimize(dfa: DFA) -> DFA {
-    let mut pool = SetInternPool::default();
-    let mut partitions: HashSet<SetId> = {
-        let dead_state_group = RoaringBitmap::from_iter([DEAD_STATE_ID]);
-        let all_states = dfa.get_all_states();
-        let nonaccepting_states =
-            [&all_states, &dfa.accepting_states, &dead_state_group].difference();
-        if nonaccepting_states.is_empty() {
-            // Nothing to minimize
-            return dfa;
-        }
-        let nonaccepting_states_intern_id = pool.intern(nonaccepting_states);
-        let accepting_states_intern_id = pool.intern(dfa.accepting_states.clone());
-        let dead_state_intern_id = pool.intern(dead_state_group);
-        HashSet::from_iter([
-            dead_state_intern_id,
-            accepting_states_intern_id,
-            nonaccepting_states_intern_id,
-        ])
-    };
-    let mut worklist = partitions.clone();
-    let transitions_image = dfa.make_transitions_image();
-    while let Some(group_id) = worklist.iter().next() {
-        let group_id = *group_id;
-        worklist.remove(&group_id);
-        let group = pool.lookup(group_id).unwrap();
-        let group_min = group.min().unwrap();
-        let group_max = group.max().unwrap();
-
-        let Some(transitions) = find_bounds(&transitions_image, group_min, group_max) else {
-            continue;
-        };
-
-        let transitions_to_group: HashMap<InpId, RoaringBitmap> = {
-            let mut group_transitions: HashMap<InpId, RoaringBitmap> = Default::default();
-            for transition in transitions {
-                if group.contains(transition.to) {
-                    group_transitions
-                        .entry(transition.input)
-                        .or_default()
-                        .insert(transition.from);
-                }
-            }
-            group_transitions
-        };
-        for from_states in transitions_to_group.values() {
-            let overlapping_sets: Vec<SetId> = partitions
-                .iter()
-                .filter(|set_id| !pool.lookup(**set_id).unwrap().is_disjoint(from_states))
-                .copied()
-                .collect();
-            for intern_id in overlapping_sets {
-                let states = pool.lookup(intern_id).unwrap();
-                let states_to_remove = [&states, from_states].intersection();
-                let remaining_states = [&states, &states_to_remove].difference();
-                if remaining_states.is_empty() {
-                    continue;
-                }
-
-                let num_states_to_remove = states_to_remove.len();
-                let num_remaining_states = remaining_states.len();
-
-                partitions.remove(&intern_id);
-                let states_to_remove_intern_id = pool.intern(states_to_remove);
-                let remaining_states_intern_id = pool.intern(remaining_states);
-                partitions.insert(states_to_remove_intern_id);
-                partitions.insert(remaining_states_intern_id);
-
-                if worklist.contains(&intern_id) {
-                    worklist.remove(&intern_id);
-                    worklist.insert(states_to_remove_intern_id);
-                    worklist.insert(remaining_states_intern_id);
-                } else if num_states_to_remove <= num_remaining_states {
-                    worklist.insert(states_to_remove_intern_id);
-                } else {
-                    worklist.insert(remaining_states_intern_id);
-                }
-            }
-        }
-    }
-
     let representative_id_from_state_id = {
-        let mut representative_id_from_state_id: HashMap<StateId, StateId> = Default::default();
-        for intern_id in &partitions {
-            let partition_element = pool.lookup(*intern_id).unwrap();
-            let representative_state_id = partition_element.min().unwrap();
-            for state_id in partition_element.iter() {
-                representative_id_from_state_id.insert(
-                    StateId::try_from(state_id).unwrap(),
-                    StateId::try_from(representative_state_id).unwrap(),
-                );
+        let partition = partition_states(&dfa);
+        let mut representative_id_from_state_id =
+            vec![DEAD_STATE_ID; partition.block_from_state.len()];
+        for block_id in 0..partition.blocks.len() {
+            let states = partition.block_states(block_id);
+            let representative_state_id = *states.iter().min().unwrap();
+            for state_id in states {
+                representative_id_from_state_id[*state_id as usize] = representative_state_id;
             }
         }
         representative_id_from_state_id
     };
 
-    let starting_state = *representative_id_from_state_id
-        .get(&dfa.starting_state)
-        .unwrap();
+    let starting_state = representative_id_from_state_id[dfa.starting_state as usize];
 
     let accepting_states = {
         let mut accepting_states: RoaringBitmap = Default::default();
         for state_id in &dfa.accepting_states {
-            accepting_states.insert(*representative_id_from_state_id.get(&state_id).unwrap());
+            accepting_states.insert(representative_id_from_state_id[state_id as usize]);
         }
         accepting_states
     };
@@ -703,10 +713,9 @@ fn do_minimize(dfa: DFA) -> DFA {
         let mut transitions: Vec<Transition> = Default::default();
         for (from, tos) in &dfa.transitions {
             for (input, to) in tos {
-                let representative = representative_id_from_state_id.get(to).unwrap();
                 transitions.push(Transition {
                     from: *from,
-                    to: *representative,
+                    to: representative_id_from_state_id[*to as usize],
                     input: *input,
                 });
             }
@@ -893,34 +902,6 @@ impl DFA {
         let subdfas = DFAInternPool::default();
         let dfa = dfa_from_regex(regex, subword_regexes, subdfas)?;
         Ok(dfa)
-    }
-
-    fn make_transitions_image(&self) -> Vec<Transition> {
-        let mut result: Vec<Transition> = Default::default();
-        for (from, tos) in &self.transitions {
-            let meaningful_inputs: IndexSet<InpId> = tos.keys().cloned().collect();
-            for (input, to) in tos {
-                result.push(Transition {
-                    from: *from,
-                    to: *to,
-                    input: *input,
-                });
-            }
-            for inp_id in self.inputs.ids() {
-                if meaningful_inputs.contains(&inp_id) {
-                    continue;
-                }
-                result.push(Transition {
-                    from: *from,
-                    to: DEAD_STATE_ID,
-                    input: inp_id,
-                });
-            }
-        }
-
-        result.sort_unstable_by_key(|transition| transition.to);
-        result.dedup(); // should be redundant
-        result
     }
 
     pub fn minimize(self) -> Self {
@@ -1525,6 +1506,7 @@ mod tests {
 
     use super::*;
 
+    use itertools::Itertools;
     use proptest::prelude::*;
 
     impl Inp {
@@ -2066,6 +2048,16 @@ foo DUPLICATED_TERM;
         #[test]
         fn minimization_preserves_language(dfa in arb_dfa(10, 3)) {
             prop_assert!(accept_same_language(&dfa, &dfa.clone().minimize()));
+        }
+
+        #[test]
+        fn minimization_leaves_no_equivalent_states(dfa in arb_dfa(10, 3)) {
+            let minimal = dfa.minimize();
+            let states = Vec::from_iter(&(minimal.get_all_states() | RoaringBitmap::from_iter([minimal.starting_state])));
+            for (left, right) in states.iter().tuple_combinations() {
+                let starting_at = |state: StateId| DFA { starting_state: state, ..minimal.clone() };
+                prop_assert!(!accept_same_language(&starting_at(*left), &starting_at(*right)));
+            }
         }
     }
 }
