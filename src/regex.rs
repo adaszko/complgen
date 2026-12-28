@@ -1,5 +1,5 @@
 use crate::check::ValidGrammar;
-use crate::intern::Interner;
+use crate::intern::{Interner, StrId};
 use crate::{Error, Result};
 use indexmap::IndexSet;
 use std::cell::RefCell;
@@ -7,7 +7,6 @@ use std::rc::Rc;
 use std::{cell::OnceCell, collections::BTreeMap, io::Write};
 
 use roaring::RoaringBitmap;
-use ustr::{Ustr, ustr};
 
 use crate::parse::{Expr, ExprId, HumanSpan};
 
@@ -17,18 +16,18 @@ pub type Position = u32;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RegexInput {
     Literal {
-        literal: Ustr,
-        description: Option<Ustr>,
+        literal: StrId,
+        description: Option<StrId>,
         fallback_level: usize,
         span: HumanSpan,
     },
     Nonterminal {
-        nonterm: Ustr,
+        nonterm: StrId,
         fallback_level: usize,
         span: HumanSpan,
     },
     Command {
-        cmd: Ustr,
+        cmd: StrId,
         zsh_compadd: bool,
         fallback_level: usize,
         span: HumanSpan,
@@ -310,18 +309,10 @@ fn do_from_expr(
             fallback: level,
             span,
         } => {
-            // Temporary Stage 3 shim until RegexInput uses StrId
-            let (literal, description) = {
-                let interner = interner.borrow();
-                (
-                    ustr(interner.lookup(*term)),
-                    description.map(|d| ustr(interner.lookup(d))),
-                )
-            };
             let result = RegexNode::Terminal(input_from_position.len() as Position);
             let input = RegexInput::Literal {
-                literal,
-                description,
+                literal: *term,
+                description: *description,
                 fallback_level: *level,
                 span: *span,
             };
@@ -349,11 +340,9 @@ fn do_from_expr(
             fallback,
             span,
         } => {
-            // Temporary Stage 3 shim until RegexInput uses StrId
-            let nonterm = ustr(interner.borrow().lookup(*nonterm));
             let result = RegexNode::Nonterminal(input_from_position.len() as Position);
             let input = RegexInput::Nonterminal {
-                nonterm,
+                nonterm: *nonterm,
                 fallback_level: *fallback,
                 span: *span,
             };
@@ -366,11 +355,9 @@ fn do_from_expr(
             fallback,
             span,
         } => {
-            // Temporary Stage 3 shim until RegexInput uses StrId
-            let cmd = ustr(interner.borrow().lookup(*cmd));
             let result = RegexNode::Command(input_from_position.len() as Position);
             let input = RegexInput::Command {
-                cmd,
+                cmd: *cmd,
                 zsh_compadd: *zsh_compadd,
                 fallback_level: *fallback,
                 span: *span,
@@ -482,6 +469,7 @@ fn do_to_dot<W: Write>(
     arena: &[RegexNode],
     input_from_position: &Vec<RegexInput>,
     subword_regexes: &RegexInternPool,
+    interner: Rc<RefCell<Interner>>,
     identifiers_prefix: &str,
     recursion_level: usize,
     visited_subwords: &mut RoaringBitmap,
@@ -531,6 +519,7 @@ fn do_to_dot<W: Write>(
                 &subword_regex.arena,
                 &subword_regex.input_from_position,
                 subword_regexes,
+                Rc::clone(&interner),
                 subword_identifiers_prefix,
                 recursion_level + 1,
                 visited_subwords,
@@ -552,6 +541,13 @@ fn do_to_dot<W: Write>(
             else {
                 unreachable!();
             };
+            let (literal, description) = {
+                let interner = interner.borrow();
+                (
+                    interner.lookup(literal).to_owned(),
+                    description.map(|d| interner.lookup(d).to_owned()),
+                )
+            };
             if let Some(description) = description {
                 writeln!(
                     output,
@@ -572,6 +568,7 @@ fn do_to_dot<W: Write>(
             let RegexInput::Nonterminal { nonterm, .. } = input else {
                 unreachable!()
             };
+            let nonterm = interner.borrow().lookup(nonterm).to_owned();
             writeln!(
                 output,
                 r#"{indentation}{node_dot_id}[label="{pos}: <{nonterm}>"];"#
@@ -584,6 +581,7 @@ fn do_to_dot<W: Write>(
             let RegexInput::Command { cmd, .. } = input_from_position[pos as usize] else {
                 unreachable!()
             };
+            let cmd = interner.borrow().lookup(cmd).to_owned();
             writeln!(
                 output,
                 r#"{indentation}{node_dot_id}[label={}];"#,
@@ -603,6 +601,7 @@ fn do_to_dot<W: Write>(
                     arena,
                     input_from_position,
                     subword_regexes,
+                    Rc::clone(&interner),
                     identifiers_prefix,
                     recursion_level,
                     visited_subwords,
@@ -622,6 +621,7 @@ fn do_to_dot<W: Write>(
                     arena,
                     input_from_position,
                     subword_regexes,
+                    Rc::clone(&interner),
                     identifiers_prefix,
                     recursion_level,
                     visited_subwords,
@@ -929,6 +929,7 @@ impl Regex {
             &self.arena,
             &self.input_from_position,
             subword_regexes,
+            Rc::clone(&self.interner),
             "",
             0,
             &mut visited_subwords,

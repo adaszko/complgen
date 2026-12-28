@@ -1,11 +1,13 @@
 use hashbrown::{HashMap, HashSet};
 use indexmap::{IndexMap, IndexSet};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, collections::BTreeSet, hash::Hash, io::Write, rc::Rc};
 
 use roaring::{MultiOps, RoaringBitmap};
 use ustr::{Ustr, ustr};
 
+use crate::intern::Interner;
 use crate::regex::{Position, Regex, RegexId, RegexInput, RegexInternPool};
 use crate::{CommandId, Error, LiteralId, Result, StateId};
 
@@ -15,7 +17,7 @@ use crate::{CommandId, Error, LiteralId, Result, StateId};
 pub const DEAD_STATE_ID: StateId = 0;
 pub const FIRST_STATE_ID: StateId = 1;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DFA {
     pub starting_state: StateId,
 
@@ -26,6 +28,20 @@ pub struct DFA {
 
     pub inputs: InpInternPool,
     pub subdfas: DFAInternPool,
+
+    pub interner: Rc<RefCell<Interner>>,
+}
+
+impl std::fmt::Debug for DFA {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DFA")
+            .field("starting_state", &self.starting_state)
+            .field("transitions", &self.transitions)
+            .field("accepting_states", &self.accepting_states)
+            .field("inputs", &self.inputs)
+            .field("subdfas", &self.subdfas)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DFA {
@@ -34,6 +50,7 @@ impl DFA {
     }
 }
 
+// Ignore `subdfas` and `interner`
 impl PartialEq for DFA {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -42,6 +59,7 @@ impl PartialEq for DFA {
             accepting_states: self_accepting_states,
             inputs: self_inputs,
             subdfas: _,
+            interner: _,
         } = self;
         let Self {
             starting_state: other_starting_state,
@@ -49,6 +67,7 @@ impl PartialEq for DFA {
             accepting_states: other_accepting_states,
             inputs: other_inputs,
             subdfas: _,
+            interner: _,
         } = other;
         self_starting_state == other_starting_state
             && self_transitions == other_transitions
@@ -59,6 +78,7 @@ impl PartialEq for DFA {
 
 impl Eq for DFA {}
 
+// Ignore `subdfas` and `interner`
 impl std::hash::Hash for DFA {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.starting_state.hash(state);
@@ -103,6 +123,7 @@ pub enum Inp {
 impl Inp {
     pub(crate) fn from_input(
         input: &RegexInput,
+        interner: Rc<RefCell<Interner>>,
         subword_regexes: &RegexInternPool,
         subdfas: &mut DFAInternPool,
         subwords_cache: &mut HashMap<RegexId, DFAId>,
@@ -113,11 +134,15 @@ impl Inp {
                 description,
                 fallback_level,
                 span: _,
-            } => Self::Literal {
-                literal,
-                description,
-                fallback_level,
-            },
+            } => {
+                // Temporary Stage 4 shim until Inp uses StrId
+                let interner = interner.borrow();
+                Self::Literal {
+                    literal: ustr(interner.lookup(literal)),
+                    description: description.map(|d| ustr(interner.lookup(d))),
+                    fallback_level,
+                }
+            }
             RegexInput::Subword {
                 subword_regex_id,
                 fallback_level,
@@ -147,6 +172,8 @@ impl Inp {
                 zsh_compadd,
                 span: _,
             } => {
+                // Temporary Stage 4 shim until Inp uses StrId
+                let cmd = ustr(interner.borrow().lookup(cmd));
                 if zsh_compadd {
                     Self::Compadd {
                         cmd,
@@ -289,7 +316,13 @@ fn dfa_from_regex(
     let inputs = {
         let mut inputs = InpInternPool::default();
         for input in &regex.input_from_position {
-            let inp = Inp::from_input(input, subword_regexes, &mut subdfas, &mut subwords_cache)?;
+            let inp = Inp::from_input(
+                input,
+                Rc::clone(&regex.interner),
+                subword_regexes,
+                &mut subdfas,
+                &mut subwords_cache,
+            )?;
             inputs.intern(inp);
         }
         inputs
@@ -307,8 +340,13 @@ fn dfa_from_regex(
             let mut set_of_positions = RoaringBitmap::new();
             for pos in &combined_state {
                 if let Some(input) = regex.input_from_position.get(*pos as usize)
-                    && Inp::from_input(input, subword_regexes, &mut subdfas, &mut subwords_cache)?
-                        == *inp
+                    && Inp::from_input(
+                        input,
+                        Rc::clone(&regex.interner),
+                        subword_regexes,
+                        &mut subdfas,
+                        &mut subwords_cache,
+                    )? == *inp
                     && let Some(positions) = followpos.get(pos)
                 {
                     set_of_positions |= positions;
@@ -349,6 +387,7 @@ fn dfa_from_regex(
         accepting_states,
         inputs,
         subdfas,
+        interner: regex.interner,
     };
 
     Ok(result)
@@ -712,6 +751,7 @@ fn do_minimize(dfa: DFA) -> DFA {
         accepting_states,
         inputs: dfa.inputs,
         subdfas: dfa.subdfas,
+        interner: dfa.interner,
     }
 }
 
@@ -1868,6 +1908,7 @@ mod tests {
                 accepting_states,
                 inputs,
                 subdfas: DFAInternPool::default(),
+                interner: Rc::new(RefCell::new(Interner::default())),
             }
         };
         let minimized = dfa.minimize();
