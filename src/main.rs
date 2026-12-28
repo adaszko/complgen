@@ -309,12 +309,19 @@ fn aot(args: &Cli) -> anyhow::Result<()> {
 
     let mut subword_regexes = RegexInternPool::default();
 
-    let regex = match Regex::from_valid_grammar(&validated, &mut subword_regexes) {
-        Ok(regex) => regex,
-        Err(e) => return handle_error(e, usage_file_path, &input, &validated.command),
+    let command = {
+        let interner = validated.interner.borrow();
+        if let Some(underscore) = interner.get("_") {
+            validated.undefined_nonterminals.remove(&underscore);
+        }
+        interner.lookup(validated.command).to_owned()
     };
 
-    validated.undefined_nonterminals.remove(&ustr::ustr("_"));
+    let regex = match Regex::from_valid_grammar(&validated, &mut subword_regexes) {
+        Ok(regex) => regex,
+        Err(e) => return handle_error(e, usage_file_path, &input, &command),
+    };
+
     if !validated.undefined_nonterminals.is_empty() {
         let mut undefs: Vec<HumanSpan> =
             validated.undefined_nonterminals.values().copied().collect();
@@ -353,7 +360,7 @@ fn aot(args: &Cli) -> anyhow::Result<()> {
 
     let dfa = match DFA::from_regex_raw(regex, &subword_regexes) {
         Ok(dfa) => dfa,
-        Err(e) => return handle_error(e, usage_file_path, &input, &validated.command),
+        Err(e) => return handle_error(e, usage_file_path, &input, &command),
     };
 
     let dfa = dfa.minimize();
@@ -371,21 +378,17 @@ fn aot(args: &Cli) -> anyhow::Result<()> {
     }
 
     if let Err(e) = dfa.check_ambiguity_best_effort() {
-        return handle_error(e, usage_file_path, &input, &validated.command);
+        return handle_error(e, usage_file_path, &input, &command);
     }
 
     let script_file = get_file_or_stdout(path)?;
     let mut writer = BufWriter::new(script_file);
 
     match shell {
-        Shell::Bash => {
-            complgen::bash::write_completion_script(&mut writer, &validated.command, &dfa)?
-        }
-        Shell::Fish => {
-            complgen::fish::write_completion_script(&mut writer, &validated.command, &dfa)?
-        }
+        Shell::Bash => complgen::bash::write_completion_script(&mut writer, &command, &dfa)?,
+        Shell::Fish => complgen::fish::write_completion_script(&mut writer, &command, &dfa)?,
         Shell::Zsh => {
-            let expected_name = format!("_{}", validated.command);
+            let expected_name = format!("_{command}");
             if path != "-"
                 && Path::new(path).file_name().unwrap_or_default() != OsStr::new(&expected_name)
             {
@@ -393,11 +396,9 @@ fn aot(args: &Cli) -> anyhow::Result<()> {
                     "warning: ZSH requires the output script to be named {expected_name:?} for autoloading to work"
                 );
             }
-            complgen::zsh::write_completion_script(&mut writer, &validated.command, &dfa)?;
+            complgen::zsh::write_completion_script(&mut writer, &command, &dfa)?;
         }
-        Shell::Pwsh => {
-            complgen::pwsh::write_completion_script(&mut writer, &validated.command, &dfa)?
-        }
+        Shell::Pwsh => complgen::pwsh::write_completion_script(&mut writer, &command, &dfa)?,
     }
 
     Ok(())

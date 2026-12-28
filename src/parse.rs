@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::io::Write;
+use std::rc::Rc;
 
 use hashbrown::HashSet;
 use nom::{
@@ -13,36 +15,53 @@ use nom::{
 };
 use nom_locate::LocatedSpan;
 
+use crate::intern::{Interner, StrId, StrIdMap, StrIdSet};
 use crate::{Error, Result};
-use ustr::{Ustr, UstrMap, UstrSet, ustr};
+use ustr::{Ustr, ustr};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Grammar {
     pub arena: Vec<Expr>,
     pub statements: Vec<Statement>,
+    pub interner: Rc<RefCell<Interner>>,
+}
+
+impl std::fmt::Debug for Grammar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grammar")
+            .field("arena", &self.arena)
+            .field("statements", &self.statements)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Grammar {
     pub fn parse(input_before: &str) -> Result<Self> {
-        let (input_after, (arena, statements)) = match grammar(Span::new(input_before)).finish() {
-            Ok((input, statements)) => (input, statements),
-            Err(e) => {
-                let span = HumanSpan::from_machine(e.input);
-                return Err(Error::ParseError(span));
-            }
-        };
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (input_after, (arena, statements)) =
+            match grammar(Span::new(input_before), Rc::clone(&interner)).finish() {
+                Ok((input, statements)) => (input, statements),
+                Err(e) => {
+                    let span = HumanSpan::from_machine(e.input);
+                    return Err(Error::ParseError(span));
+                }
+            };
 
         if !input_after.is_empty() {
             let span = HumanSpan::from_machine(input_after);
             return Err(Error::ParseError(span));
         }
 
-        let g = Grammar { arena, statements };
+        let g = Grammar {
+            arena,
+            statements,
+            interner,
+        };
 
         Ok(g)
     }
 
-    pub(crate) fn iter_call_variants(&self) -> impl Iterator<Item = (Ustr, HumanSpan, ExprId)> {
+    pub(crate) fn iter_call_variants(&self) -> impl Iterator<Item = (StrId, HumanSpan, ExprId)> {
         self.statements.iter().filter_map(|v| match v {
             Statement::CallVariant {
                 name,
@@ -63,10 +82,11 @@ impl Grammar {
     pub(crate) fn get_specializations(
         &self,
         target_shell: Shell,
-    ) -> Result<(UstrMap<UserSpec>, UstrMap<(Ustr, HumanSpan)>)> {
-        let mut specializations: UstrMap<UserSpec> = Default::default();
-        let mut fallbacks: UstrMap<(Ustr, HumanSpan)> = Default::default();
-        let mut specialized_nonterminals: UstrSet = Default::default();
+    ) -> Result<(StrIdMap<UserSpec>, StrIdMap<(StrId, HumanSpan)>)> {
+        let mut specializations: StrIdMap<UserSpec> = Default::default();
+        let mut fallbacks: StrIdMap<(StrId, HumanSpan)> = Default::default();
+        let mut specialized_nonterminals: StrIdSet = Default::default();
+        let mut interner = self.interner.borrow_mut();
         for defn in self.iter_nonterm_defns() {
             let NontermDefn {
                 shell: Some((shell_name, shell_span)),
@@ -82,37 +102,39 @@ impl Grammar {
                     return Err(Error::NonCommandSpecialization(*rhs.get_span()));
                 }
             };
-            if Shell::from_str(shell_name, *shell_span)? != target_shell {
+            if Shell::from_str(interner.lookup(*shell_name), *shell_span)? != target_shell {
                 continue;
             }
             if let Some(UserSpec { span, .. }) = specializations.get(&defn.lhs_name) {
                 return Err(Error::DuplicateNonterminalDefinition(*span, defn.lhs_span));
             }
+            // Temporary Stage 2 shim until Expr::Command uses StrId
+            let cmd = interner.intern(command.as_str());
             match target_shell {
                 Shell::Bash => {
-                    specializations.entry(defn.lhs_name).insert_entry(UserSpec {
-                        cmd: *command,
+                    specializations.entry(defn.lhs_name).insert(UserSpec {
+                        cmd,
                         span: defn.lhs_span,
                         used: false,
                     });
                 }
                 Shell::Fish => {
-                    specializations.entry(defn.lhs_name).insert_entry(UserSpec {
-                        cmd: *command,
+                    specializations.entry(defn.lhs_name).insert(UserSpec {
+                        cmd,
                         span: defn.lhs_span,
                         used: false,
                     });
                 }
                 Shell::Zsh => {
-                    specializations.entry(defn.lhs_name).insert_entry(UserSpec {
-                        cmd: *command,
+                    specializations.entry(defn.lhs_name).insert(UserSpec {
+                        cmd,
                         span: defn.lhs_span,
                         used: false,
                     });
                 }
                 Shell::Pwsh => {
-                    specializations.entry(defn.lhs_name).insert_entry(UserSpec {
-                        cmd: *command,
+                    specializations.entry(defn.lhs_name).insert(UserSpec {
+                        cmd,
                         span: defn.lhs_span,
                         used: false,
                     });
@@ -135,7 +157,9 @@ impl Grammar {
             if let Some((_, span)) = fallbacks.get(&defn.lhs_name) {
                 return Err(Error::DuplicateNonterminalDefinition(*span, defn.lhs_span));
             }
-            fallbacks.insert(defn.lhs_name, (*cmd, defn.lhs_span));
+            // Temporary Stage 2 shim until Expr::Command uses StrId
+            let cmd = interner.intern(cmd.as_str());
+            fallbacks.insert(defn.lhs_name, (cmd, defn.lhs_span));
         }
 
         Ok((specializations, fallbacks))
@@ -282,16 +306,16 @@ impl Shell {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UserSpec {
-    pub cmd: Ustr,
+    pub cmd: StrId,
     pub span: HumanSpan,
     pub used: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BuiltinSpec {
-    pub cmd: Ustr,
+    pub cmd: StrId,
 }
 
 impl std::fmt::Debug for Expr {
@@ -1122,16 +1146,16 @@ pub(crate) fn expr<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NontermDefn {
-    pub(crate) lhs_name: Ustr,
+    pub(crate) lhs_name: StrId,
     pub(crate) lhs_span: HumanSpan,
-    pub(crate) shell: Option<(Ustr, HumanSpan)>,
+    pub(crate) shell: Option<(StrId, HumanSpan)>,
     pub(crate) rhs_expr_id: ExprId,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CallVariant {
-        name: Ustr,
+        name: StrId,
         name_span: HumanSpan,
         expr: ExprId,
     },
@@ -1142,7 +1166,11 @@ fn end_of_statement<'s>(input: Span<'s>) -> IResult<Span<'s>, ()> {
     alt((map(char(';'), |_| ()), map(eof, |_| ()))).parse(input)
 }
 
-fn call_variant<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, Statement> {
+fn call_variant<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, Statement> {
     let (after, name) = terminal(input)?;
     let name_span = HumanSpan::from_range(input, after);
     let (after, _) = multiblanks1(after)?;
@@ -1150,8 +1178,9 @@ fn call_variant<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>,
     let (after, _) = multiblanks0(after)?;
     let (after, _) = end_of_statement(after)?;
 
+    let name = interner.borrow_mut().intern(&name);
     let production = Statement::CallVariant {
-        name: ustr(&name),
+        name,
         name_span,
         expr,
     };
@@ -1159,7 +1188,10 @@ fn call_variant<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>,
     Ok((after, production))
 }
 
-fn nonterm_specialization(input: Span) -> IResult<Span, (Ustr, HumanSpan, Ustr, HumanSpan)> {
+fn nonterm_specialization<'s>(
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, (StrId, HumanSpan, StrId, HumanSpan)> {
     let before_name = input;
     let (input, _) = char('<')(input)?;
     let (input, name) = is_not(">@")(input)?;
@@ -1169,22 +1201,29 @@ fn nonterm_specialization(input: Span) -> IResult<Span, (Ustr, HumanSpan, Ustr, 
     let shell_span = HumanSpan::from_range(before_shell, input);
     let (input, _) = char('>')(input)?;
     let nonterm_span = HumanSpan::from_range(before_name, input);
+    let mut interner = interner.borrow_mut();
     Ok((
         input,
         (
-            ustr(name.into_fragment()),
+            interner.intern(name.into_fragment()),
             nonterm_span,
-            ustr(shell.into_fragment()),
+            interner.intern(shell.into_fragment()),
             shell_span,
         ),
     ))
 }
 
-fn nonterm_def(input: Span) -> IResult<Span, (Ustr, HumanSpan, Option<(Ustr, HumanSpan)>)> {
-    if let Ok((input, (name, nonterm_span, shell, shell_span))) = nonterm_specialization(input) {
+fn nonterm_def<'s>(
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, (StrId, HumanSpan, Option<(StrId, HumanSpan)>)> {
+    if let Ok((input, (name, nonterm_span, shell, shell_span))) =
+        nonterm_specialization(Rc::clone(&interner), input)
+    {
         return Ok((input, (name, nonterm_span, Some((shell, shell_span)))));
     }
     if let Ok((input, (name, nonterm_span))) = nonterm(input) {
+        let name = interner.borrow_mut().intern(name.as_str());
         return Ok((input, (name, nonterm_span, None)));
     }
     fail().parse(input)
@@ -1192,9 +1231,10 @@ fn nonterm_def(input: Span) -> IResult<Span, (Ustr, HumanSpan, Option<(Ustr, Hum
 
 fn nonterm_def_statement<'s>(
     arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
     input: Span<'s>,
 ) -> IResult<Span<'s>, Statement> {
-    let (input, (name, nonterm_span, shell)) = nonterm_def(input)?;
+    let (input, (name, nonterm_span, shell)) = nonterm_def(interner, input)?;
     let (input, _) = multiblanks0(input)?;
     let (input, _) = alt((tag("::="), tag("="))).parse(input)?;
     let (input, _) = multiblanks0(input)?;
@@ -1212,23 +1252,31 @@ fn nonterm_def_statement<'s>(
     Ok((input, stmt))
 }
 
-fn statement<'s>(arena: &mut Vec<Expr>, input: Span<'s>) -> IResult<Span<'s>, Statement> {
+fn statement<'s>(
+    arena: &mut Vec<Expr>,
+    interner: Rc<RefCell<Interner>>,
+    input: Span<'s>,
+) -> IResult<Span<'s>, Statement> {
     let (input, stmt) = 'alt: {
-        if let Ok((input, stmt)) = call_variant(arena, input) {
+        if let Ok((input, stmt)) = call_variant(arena, Rc::clone(&interner), input) {
             break 'alt (input, stmt);
         }
 
-        nonterm_def_statement(arena, input)?
+        nonterm_def_statement(arena, interner, input)?
     };
 
     let (input, _) = multiblanks0(input)?;
     Ok((input, stmt))
 }
 
-fn grammar(input: Span) -> IResult<Span, (Vec<Expr>, Vec<Statement>)> {
+fn grammar<'s>(
+    input: Span<'s>,
+    interner: Rc<RefCell<Interner>>,
+) -> IResult<Span<'s>, (Vec<Expr>, Vec<Statement>)> {
     let mut arena = Vec::new();
     let (input, _) = multiblanks0(input)?;
-    let (input, statements) = many0(|i| statement(&mut arena, i)).parse(input)?;
+    let (input, statements) =
+        many0(|i| statement(&mut arena, Rc::clone(&interner), i)).parse(input)?;
     let (input, _) = multiblanks0(input)?;
     Ok((input, (arena, statements)))
 }
@@ -1684,7 +1732,8 @@ pub(crate) mod tests {
     fn parses_variant() {
         const INPUT: &str = r#"foo bar;"#;
         let mut arena: Vec<Expr> = Default::default();
-        let (s, v) = call_variant(&mut arena, Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, v) = call_variant(&mut arena, Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
         let Statement::CallVariant {
             name: head,
@@ -1694,7 +1743,7 @@ pub(crate) mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(head, ustr("foo"));
+        assert_eq!(interner.borrow().lookup(head), "foo");
         let expected = alloc(&mut arena, Expr::term("bar"));
         assert!(teq(actual, expected, &arena));
     }
@@ -1717,7 +1766,7 @@ foo baz;
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("foo"));
+        assert_eq!(g.interner.borrow().lookup(*head), "foo");
         let expected_bar_id = alloc(&mut g.arena, Expr::term("bar"));
         assert!(teq(*actual_expr_id, expected_bar_id, &g.arena));
 
@@ -1730,7 +1779,7 @@ foo baz;
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("foo"));
+        assert_eq!(g.interner.borrow().lookup(*head), "foo");
         let expected_baz_id = alloc(&mut g.arena, Expr::term("baz"));
         assert!(teq(*actual_expr_id, expected_baz_id, &g.arena));
     }
@@ -1751,7 +1800,7 @@ foo baz;
             _ => panic!("Expected CallVariant"),
         };
 
-        assert_eq!(head, ustr("darcs"));
+        assert_eq!(g.interner.borrow().lookup(head), "darcs");
 
         let help_id = alloc(&mut g.arena, Expr::term("help"));
 
@@ -1885,7 +1934,7 @@ grep [<OPTION>]... <PATTERNS> [<FILE>]...;
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("grep"));
+        assert_eq!(g.interner.borrow().lookup(*head), "grep");
 
         let option_nonterm_id = alloc(&mut g.arena, Expr::nontermref("OPTION"));
         let optional_option_id = alloc(
@@ -1937,7 +1986,7 @@ grep [<OPTION>]... <PATTERNS> [<FILE>]...;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("OPTION"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "OPTION");
         assert!(shell.is_none());
         let color_term_id = alloc(&mut g.arena, Expr::term("--color"));
         let when_nonterm_id = alloc(&mut g.arena, Expr::nontermref("WHEN"));
@@ -1960,7 +2009,7 @@ grep [<OPTION>]... <PATTERNS> [<FILE>]...;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("WHEN"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "WHEN");
         assert!(shell.is_none());
         let always_term_id = alloc(&mut g.arena, Expr::term("always"));
         let never_term_id = alloc(&mut g.arena, Expr::term("never"));
@@ -2007,7 +2056,7 @@ grep [<OPTION>]... <PATTERNS> [<FILE>]...;
             _ => panic!("Expected NonterminalDefinition"),
         };
 
-        assert_eq!(*symbol, ustr("OPTION"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "OPTION");
         assert!(shell.is_none());
 
         let extended_regexp_id = alloc(&mut g.arena, Expr::term("--extended-regexp"));
@@ -2047,7 +2096,7 @@ cargo [+{{{ rustup toolchain list | cut -d' ' -f1 }}}]
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("cargo"));
+        assert_eq!(g.interner.borrow().lookup(*head), "cargo");
 
         let plus_id = alloc(&mut g.arena, Expr::term("+"));
         let cmd_id = alloc(
@@ -2122,7 +2171,7 @@ grep --color=<WHEN> --version;
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("grep"));
+        assert_eq!(g.interner.borrow().lookup(*head), "grep");
 
         let color_eq_id = alloc(&mut g.arena, Expr::term("--color="));
         let when_nonterm_id = alloc(&mut g.arena, Expr::nontermref("WHEN"));
@@ -2154,7 +2203,7 @@ grep --color=<WHEN> --version;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("WHEN"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "WHEN");
         assert!(shell.is_none());
 
         let always_id = alloc(&mut g.arena, Expr::term("always"));
@@ -2186,7 +2235,7 @@ grep --color=(always | never | auto);
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("grep"));
+        assert_eq!(g.interner.borrow().lookup(*head), "grep");
 
         let color_eq_id = alloc(&mut g.arena, Expr::term("--color="));
         let always_id = alloc(&mut g.arena, Expr::term("always"));
@@ -2232,7 +2281,7 @@ strace -e <EXPR>;
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("strace"));
+        assert_eq!(g.interner.borrow().lookup(*head), "strace");
         let e_id = alloc(&mut g.arena, Expr::term("-e"));
         let expr_nonterm_id = alloc(&mut g.arena, Expr::nontermref("EXPR"));
         let expected_expr1_id = alloc(
@@ -2254,7 +2303,7 @@ strace -e <EXPR>;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("EXPR"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "EXPR");
         assert!(shell.is_none());
         let qualifier_nonterm_id = alloc(&mut g.arena, Expr::nontermref("qualifier"));
         let eq_id = alloc(&mut g.arena, Expr::term("="));
@@ -2324,7 +2373,7 @@ strace -e <EXPR>;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("qualifier"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "qualifier");
         assert!(shell.is_none());
         let trace_id = alloc(&mut g.arena, Expr::term("trace"));
         let read_id = alloc(&mut g.arena, Expr::term("read"));
@@ -2349,7 +2398,7 @@ strace -e <EXPR>;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("value"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "value");
         assert!(shell.is_none());
         let file_percent_id = alloc(&mut g.arena, Expr::term("%file"));
         let file_id = alloc(&mut g.arena, Expr::term("file"));
@@ -2385,7 +2434,7 @@ lsof -s<PROTOCOL>:<STATE-SPEC>[,<STATE-SPEC>]...;
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("lsof"));
+        assert_eq!(g.interner.borrow().lookup(*head), "lsof");
         let s_id = alloc(&mut g.arena, Expr::term("-s"));
         let protocol_id = alloc(&mut g.arena, Expr::nontermref("PROTOCOL"));
         let colon_id = alloc(&mut g.arena, Expr::term(":"));
@@ -2433,7 +2482,7 @@ lsof -s<PROTOCOL>:<STATE-SPEC>[,<STATE-SPEC>]...;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("PROTOCOL"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "PROTOCOL");
         assert!(shell.is_none());
         let tcp_id = alloc(&mut g.arena, Expr::term("TCP"));
         let udp_id = alloc(&mut g.arena, Expr::term("UDP"));
@@ -2456,7 +2505,7 @@ lsof -s<PROTOCOL>:<STATE-SPEC>[,<STATE-SPEC>]...;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("STATE-SPEC"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "STATE-SPEC");
         assert!(shell.is_none());
         let caret_id = alloc(&mut g.arena, Expr::term("^"));
         let opt_caret_id = alloc(
@@ -2487,7 +2536,7 @@ lsof -s<PROTOCOL>:<STATE-SPEC>[,<STATE-SPEC>]...;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("STATE"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "STATE");
         assert!(shell.is_none());
         let listen_id = alloc(&mut g.arena, Expr::term("LISTEN"));
         let closed_id = alloc(&mut g.arena, Expr::term("CLOSED"));
@@ -2519,7 +2568,7 @@ cargo [+<toolchain>] [<OPTIONS>] [<COMMAND>];
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("cargo"));
+        assert_eq!(g.interner.borrow().lookup(*head), "cargo");
 
         let plus_id = alloc(&mut g.arena, Expr::term("+"));
         let toolchain_id = alloc(&mut g.arena, Expr::nontermref("toolchain"));
@@ -2576,7 +2625,7 @@ cargo [+<toolchain>] [<OPTIONS>] [<COMMAND>];
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("toolchain"));
+        assert_eq!(g.interner.borrow().lookup(*symbol), "toolchain");
         assert!(shell.is_none());
         let expected_expr2_id = alloc(
             &mut g.arena,
@@ -2658,7 +2707,7 @@ grep --extended-regexp "PATTERNS are extended regular expressions";
             } => (head, *expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("grep"));
+        assert_eq!(g.interner.borrow().lookup(*head), "grep");
         let expected = alloc(
             &mut g.arena,
             Expr::term_descr(
@@ -2682,7 +2731,7 @@ grep --extended-regexp "PATTERNS are extended regular expressions";
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("foo.sh"));
+        assert_eq!(g.interner.borrow().lookup(*head), "foo.sh");
         let h_id = alloc(&mut g.arena, Expr::term("-h"));
         let expected_expr_id = alloc(
             &mut g.arena,
@@ -2697,10 +2746,13 @@ grep --extended-regexp "PATTERNS are extended regular expressions";
     #[test]
     fn parses_nonterminal_shell_specific() {
         const INPUT: &str = r#"<FILE@bash>"#;
-        let (s, (nonterm, _, shell, _)) = nonterm_specialization(Span::new(INPUT)).unwrap();
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (s, (nonterm, _, shell, _)) =
+            nonterm_specialization(Rc::clone(&interner), Span::new(INPUT)).unwrap();
         assert!(s.is_empty());
-        assert_eq!(nonterm, "FILE");
-        assert_eq!(shell, "bash");
+        let interner = interner.borrow();
+        assert_eq!(interner.lookup(nonterm), "FILE");
+        assert_eq!(interner.lookup(shell), "bash");
     }
 
     #[test]

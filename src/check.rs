@@ -1,7 +1,10 @@
+use std::cell::RefCell;
 use std::debug_assert;
+use std::rc::Rc;
 
 use hashbrown::HashSet;
 
+use crate::intern::{Interner, StrId, StrIdMap, StrIdSet};
 use crate::{
     Error, Result,
     parse::{
@@ -9,16 +12,29 @@ use crate::{
         flatten_expr,
     },
 };
-use ustr::{Ustr, UstrMap, UstrSet, ustr};
+use ustr::{Ustr, UstrMap, ustr};
 
-#[derive(Debug)]
 pub struct ValidGrammar {
-    pub command: Ustr,
+    pub command: StrId,
     pub expr: ExprId,
     pub arena: Vec<Expr>,
-    pub undefined_nonterminals: UstrMap<HumanSpan>,
-    pub unused_nonterminals: UstrMap<HumanSpan>,
-    pub unused_specializations: UstrMap<HumanSpan>,
+    pub undefined_nonterminals: StrIdMap<HumanSpan>,
+    pub unused_nonterminals: StrIdMap<HumanSpan>,
+    pub unused_specializations: StrIdMap<HumanSpan>,
+    pub interner: Rc<RefCell<Interner>>,
+}
+
+impl std::fmt::Debug for ValidGrammar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidGrammar")
+            .field("command", &self.command)
+            .field("expr", &self.expr)
+            .field("arena", &self.arena)
+            .field("undefined_nonterminals", &self.undefined_nonterminals)
+            .field("unused_nonterminals", &self.unused_nonterminals)
+            .field("unused_specializations", &self.unused_specializations)
+            .finish_non_exhaustive()
+    }
 }
 
 // Contrary to flatten_expr(), preserves the topmost subword node.
@@ -418,7 +434,7 @@ impl ValidGrammar {
     pub fn from_grammar(mut grammar: Grammar, shell: Shell) -> Result<Self> {
         // 1. Ensure the grammar defines completions for at most one command.
         let (command, command_span) = {
-            let mut commands: Vec<(Ustr, HumanSpan)> = grammar
+            let mut commands: Vec<(StrId, HumanSpan)> = grammar
                 .iter_call_variants()
                 .map(|(cmd, span, _)| (cmd, span))
                 .collect();
@@ -437,7 +453,7 @@ impl ValidGrammar {
             commands[0]
         };
 
-        if !is_valid_command_name(&command) {
+        if !is_valid_command_name(grammar.interner.borrow().lookup(command)) {
             return Err(crate::Error::InvalidCommandName(command_span));
         }
 
@@ -462,8 +478,8 @@ impl ValidGrammar {
         };
 
         // 3. Collect nonterminal definitions for expansion
-        let mut nonterminal_definitions: UstrMap<NontermDefn> = {
-            let mut nonterminal_definitions: UstrMap<NontermDefn> = Default::default();
+        let mut nonterminal_definitions: StrIdMap<NontermDefn> = {
+            let mut nonterminal_definitions: StrIdMap<NontermDefn> = Default::default();
             for defn in grammar.iter_nonterm_defns() {
                 if defn.shell.is_some() {
                     continue;
@@ -486,9 +502,9 @@ impl ValidGrammar {
         let expr = distribute_descriptions(&mut grammar.arena, expr);
 
         let (mut user_specs, fallback_specs) = grammar.get_specializations(shell)?;
-        let builtin_specs = make_builtin_specializations(shell);
+        let builtin_specs = make_builtin_specializations(shell, Rc::clone(&grammar.interner));
 
-        let mut unused_nonterminals: UstrMap<HumanSpan> = nonterminal_definitions
+        let mut unused_nonterminals: StrIdMap<HumanSpan> = nonterminal_definitions
             .iter()
             .map(|(nonterm, defn)| (*nonterm, defn.lhs_span))
             .collect();
@@ -497,6 +513,7 @@ impl ValidGrammar {
                 defn.rhs_expr_id,
                 &mut grammar.arena,
                 shell,
+                Rc::clone(&grammar.interner),
                 &mut user_specs,
                 &builtin_specs,
                 &fallback_specs,
@@ -508,6 +525,7 @@ impl ValidGrammar {
             expr,
             &mut grammar.arena,
             shell,
+            Rc::clone(&grammar.interner),
             &mut user_specs,
             &builtin_specs,
             &fallback_specs,
@@ -520,9 +538,11 @@ impl ValidGrammar {
             .map(|(name, spec)| (*name, spec.span))
             .collect();
 
-        for nonterminal in
-            get_nonterminals_resolution_order(&grammar.arena, &nonterminal_definitions)?
-        {
+        for nonterminal in get_nonterminals_resolution_order(
+            &grammar.arena,
+            &nonterminal_definitions,
+            Rc::clone(&grammar.interner),
+        )? {
             let e = nonterminal_definitions
                 .get(&nonterminal)
                 .unwrap()
@@ -531,6 +551,7 @@ impl ValidGrammar {
                 &mut grammar.arena,
                 e,
                 &nonterminal_definitions,
+                Rc::clone(&grammar.interner),
                 &mut unused_nonterminals,
             );
             nonterminal_definitions
@@ -539,12 +560,18 @@ impl ValidGrammar {
                 .rhs_expr_id = new_e;
         }
 
-        check_subword_spaces(&grammar.arena, expr, &nonterminal_definitions)?;
+        check_subword_spaces(
+            &grammar.arena,
+            expr,
+            &nonterminal_definitions,
+            Rc::clone(&grammar.interner),
+        )?;
 
         let expr = resolve_nonterminals(
             &mut grammar.arena,
             expr,
             &nonterminal_definitions,
+            Rc::clone(&grammar.interner),
             &mut unused_nonterminals,
         );
 
@@ -555,7 +582,8 @@ impl ValidGrammar {
 
         // Whatever nonterminals remained in the expression tree after nonterminal expansion,
         // they're undefined.
-        let undefined_nonterminals = get_nonterm_refs(&grammar.arena, expr);
+        let undefined_nonterminals =
+            get_nonterm_refs(&grammar.arena, expr, Rc::clone(&grammar.interner));
 
         let g = ValidGrammar {
             arena: grammar.arena,
@@ -564,6 +592,7 @@ impl ValidGrammar {
             undefined_nonterminals,
             unused_nonterminals,
             unused_specializations,
+            interner: Rc::clone(&grammar.interner),
         };
         Ok(g)
     }
@@ -606,10 +635,18 @@ fn expr_get_tail(arena: &[Expr], expr_id: ExprId) -> ExprId {
 fn check_subword_spaces(
     arena: &[Expr],
     expr_id: ExprId,
-    nonterms: &UstrMap<NontermDefn>,
+    nonterms: &StrIdMap<NontermDefn>,
+    interner: Rc<RefCell<Interner>>,
 ) -> Result<()> {
     let mut nonterm_expn_trace: Vec<HumanSpan> = Default::default();
-    do_check_subword_spaces(arena, expr_id, nonterms, &mut nonterm_expn_trace, false)
+    do_check_subword_spaces(
+        arena,
+        expr_id,
+        nonterms,
+        interner,
+        &mut nonterm_expn_trace,
+        false,
+    )
 }
 
 // Disallows spaces in subword expressions, e.g.
@@ -621,7 +658,8 @@ fn check_subword_spaces(
 fn do_check_subword_spaces(
     arena: &[Expr],
     expr_id: ExprId,
-    nonterms: &UstrMap<NontermDefn>,
+    nonterms: &StrIdMap<NontermDefn>,
+    interner: Rc<RefCell<Interner>>,
     nonterm_expn_trace: &mut Vec<HumanSpan>,
     within_subword: bool,
 ) -> Result<()> {
@@ -632,6 +670,7 @@ fn do_check_subword_spaces(
                     arena,
                     *child,
                     nonterms,
+                    Rc::clone(&interner),
                     nonterm_expn_trace,
                     within_subword,
                 )?;
@@ -665,6 +704,7 @@ fn do_check_subword_spaces(
                     arena,
                     *child,
                     nonterms,
+                    Rc::clone(&interner),
                     nonterm_expn_trace,
                     within_subword,
                 )?;
@@ -673,7 +713,11 @@ fn do_check_subword_spaces(
         }
         Expr::Terminal { .. } => Ok(()),
         Expr::NontermRef { nonterm, span, .. } => {
-            let Some(expn) = nonterms.get(nonterm) else {
+            // Temporary Stage 2 shim until Expr::NontermRef uses StrId
+            let Some(nonterm_id) = interner.borrow().get(nonterm.as_str()) else {
+                return Ok(());
+            };
+            let Some(expn) = nonterms.get(&nonterm_id) else {
                 return Ok(());
             };
             nonterm_expn_trace.push(*span);
@@ -681,6 +725,7 @@ fn do_check_subword_spaces(
                 arena,
                 expn.rhs_expr_id,
                 nonterms,
+                interner,
                 nonterm_expn_trace,
                 within_subword,
             )?;
@@ -689,7 +734,7 @@ fn do_check_subword_spaces(
         }
         Expr::Command { .. } => Ok(()),
         Expr::Subword { root_id: child, .. } => {
-            do_check_subword_spaces(arena, *child, nonterms, nonterm_expn_trace, true)
+            do_check_subword_spaces(arena, *child, nonterms, interner, nonterm_expn_trace, true)
         }
         Expr::Alternative { children, .. } => {
             for child in children {
@@ -697,6 +742,7 @@ fn do_check_subword_spaces(
                     arena,
                     *child,
                     nonterms,
+                    Rc::clone(&interner),
                     nonterm_expn_trace,
                     within_subword,
                 )?;
@@ -709,18 +755,29 @@ fn do_check_subword_spaces(
                     arena,
                     *child,
                     nonterms,
+                    Rc::clone(&interner),
                     nonterm_expn_trace,
                     within_subword,
                 )?;
             }
             Ok(())
         }
-        Expr::Optional { child, .. } => {
-            do_check_subword_spaces(arena, *child, nonterms, nonterm_expn_trace, within_subword)
-        }
-        Expr::Many1 { child, .. } => {
-            do_check_subword_spaces(arena, *child, nonterms, nonterm_expn_trace, within_subword)
-        }
+        Expr::Optional { child, .. } => do_check_subword_spaces(
+            arena,
+            *child,
+            nonterms,
+            interner,
+            nonterm_expn_trace,
+            within_subword,
+        ),
+        Expr::Many1 { child, .. } => do_check_subword_spaces(
+            arena,
+            *child,
+            nonterms,
+            interner,
+            nonterm_expn_trace,
+            within_subword,
+        ),
         Expr::DistributiveDescription { .. } => {
             unreachable!("wrong compilation phases order")
         }
@@ -731,10 +788,11 @@ fn specialize_nonterminals(
     expr_id: ExprId,
     expr_arena: &mut Vec<Expr>,
     shell: Shell,
-    user_specs: &mut UstrMap<UserSpec>,
-    builtin_specs: &UstrMap<BuiltinSpec>,
-    fallback_specs: &UstrMap<(Ustr, HumanSpan)>,
-    unused_nonterminals: &mut UstrMap<HumanSpan>,
+    interner: Rc<RefCell<Interner>>,
+    user_specs: &mut StrIdMap<UserSpec>,
+    builtin_specs: &StrIdMap<BuiltinSpec>,
+    fallback_specs: &StrIdMap<(StrId, HumanSpan)>,
+    unused_nonterminals: &mut StrIdMap<HumanSpan>,
 ) -> ExprId {
     match expr_arena[expr_id].clone() {
         Expr::Terminal { .. } | Expr::Command { .. } => expr_id,
@@ -743,17 +801,27 @@ fn specialize_nonterminals(
             fallback,
             span,
         } => {
-            unused_nonterminals.remove(&nonterm);
+            // Temporary Stage 2 shim until Expr uses StrId
+            let (cmd, zsh_compadd) = {
+                let interner = interner.borrow();
+                let Some(nonterm_id) = interner.get(nonterm.as_str()) else {
+                    return expr_id;
+                };
+                unused_nonterminals.remove(&nonterm_id);
 
-            let (cmd, zsh_compadd) = if let Some(ref mut spec) = user_specs.get_mut(&nonterm) {
-                spec.used = true;
-                (spec.cmd, true)
-            } else if let Some(BuiltinSpec { cmd }) = builtin_specs.get(&nonterm) {
-                (*cmd, true)
-            } else if let Some((cmd, _)) = fallback_specs.get(&nonterm) {
-                (*cmd, false)
-            } else {
-                return expr_id;
+                let (cmd, zsh_compadd) = if let Some(ref mut spec) = user_specs.get_mut(&nonterm_id)
+                {
+                    spec.used = true;
+                    (spec.cmd, true)
+                } else if let Some(BuiltinSpec { cmd }) = builtin_specs.get(&nonterm_id) {
+                    (*cmd, true)
+                } else if let Some((cmd, _)) = fallback_specs.get(&nonterm_id) {
+                    (*cmd, false)
+                } else {
+                    return expr_id;
+                };
+
+                (ustr(interner.lookup(cmd)), zsh_compadd)
             };
 
             let new_node = match shell {
@@ -794,6 +862,7 @@ fn specialize_nonterminals(
                 child,
                 expr_arena,
                 shell,
+                interner,
                 user_specs,
                 builtin_specs,
                 fallback_specs,
@@ -820,6 +889,7 @@ fn specialize_nonterminals(
                         *child,
                         expr_arena,
                         shell,
+                        Rc::clone(&interner),
                         user_specs,
                         builtin_specs,
                         fallback_specs,
@@ -848,6 +918,7 @@ fn specialize_nonterminals(
                         *child,
                         expr_arena,
                         shell,
+                        Rc::clone(&interner),
                         user_specs,
                         builtin_specs,
                         fallback_specs,
@@ -873,6 +944,7 @@ fn specialize_nonterminals(
                 child,
                 expr_arena,
                 shell,
+                interner,
                 user_specs,
                 builtin_specs,
                 fallback_specs,
@@ -895,6 +967,7 @@ fn specialize_nonterminals(
                 child,
                 expr_arena,
                 shell,
+                interner,
                 user_specs,
                 builtin_specs,
                 fallback_specs,
@@ -921,6 +994,7 @@ fn specialize_nonterminals(
                         *child,
                         expr_arena,
                         shell,
+                        Rc::clone(&interner),
                         user_specs,
                         builtin_specs,
                         fallback_specs,
@@ -947,8 +1021,9 @@ fn specialize_nonterminals(
 fn resolve_nonterminals(
     arena: &mut Vec<Expr>,
     expr_id: ExprId,
-    vars: &UstrMap<NontermDefn>,
-    unused_nonterminals: &mut UstrMap<HumanSpan>,
+    vars: &StrIdMap<NontermDefn>,
+    interner: Rc<RefCell<Interner>>,
+    unused_nonterminals: &mut StrIdMap<HumanSpan>,
 ) -> ExprId {
     match arena[expr_id].clone() {
         Expr::Terminal { .. } | Expr::Command { .. } => expr_id,
@@ -957,7 +1032,7 @@ fn resolve_nonterminals(
             fallback,
             span,
         } => {
-            let new_child = resolve_nonterminals(arena, child, vars, unused_nonterminals);
+            let new_child = resolve_nonterminals(arena, child, vars, interner, unused_nonterminals);
             if child == new_child {
                 expr_id
             } else {
@@ -971,17 +1046,31 @@ fn resolve_nonterminals(
                 )
             }
         }
-        Expr::NontermRef { nonterm: name, .. } => match vars.get(&name) {
-            Some(replacement) => {
-                unused_nonterminals.remove(&name);
-                replacement.rhs_expr_id
+        Expr::NontermRef { nonterm: name, .. } => {
+            // Temporary Stage 2 shim until Expr::NontermRef uses StrId
+            let Some(name_id) = interner.borrow().get(name.as_str()) else {
+                return expr_id;
+            };
+            match vars.get(&name_id) {
+                Some(replacement) => {
+                    unused_nonterminals.remove(&name_id);
+                    replacement.rhs_expr_id
+                }
+                None => expr_id,
             }
-            None => expr_id,
-        },
+        }
         Expr::Sequence { children, span } => {
             let new_children: Vec<ExprId> = children
                 .iter()
-                .map(|child| resolve_nonterminals(arena, *child, vars, unused_nonterminals))
+                .map(|child| {
+                    resolve_nonterminals(
+                        arena,
+                        *child,
+                        vars,
+                        Rc::clone(&interner),
+                        unused_nonterminals,
+                    )
+                })
                 .collect();
 
             if children == new_children {
@@ -999,7 +1088,15 @@ fn resolve_nonterminals(
         Expr::Alternative { children, span } => {
             let new_children: Vec<ExprId> = children
                 .iter()
-                .map(|child| resolve_nonterminals(arena, *child, vars, unused_nonterminals))
+                .map(|child| {
+                    resolve_nonterminals(
+                        arena,
+                        *child,
+                        vars,
+                        Rc::clone(&interner),
+                        unused_nonterminals,
+                    )
+                })
                 .collect();
 
             if children == new_children {
@@ -1015,7 +1112,7 @@ fn resolve_nonterminals(
             }
         }
         Expr::Optional { child, span } => {
-            let new_child = resolve_nonterminals(arena, child, vars, unused_nonterminals);
+            let new_child = resolve_nonterminals(arena, child, vars, interner, unused_nonterminals);
             if child == new_child {
                 expr_id
             } else {
@@ -1029,7 +1126,7 @@ fn resolve_nonterminals(
             }
         }
         Expr::Many1 { child, span } => {
-            let new_child = resolve_nonterminals(arena, child, vars, unused_nonterminals);
+            let new_child = resolve_nonterminals(arena, child, vars, interner, unused_nonterminals);
             if child == new_child {
                 expr_id
             } else {
@@ -1048,7 +1145,15 @@ fn resolve_nonterminals(
         Expr::Fallback { children, span } => {
             let new_children: Vec<ExprId> = children
                 .iter()
-                .map(|child| resolve_nonterminals(arena, *child, vars, unused_nonterminals))
+                .map(|child| {
+                    resolve_nonterminals(
+                        arena,
+                        *child,
+                        vars,
+                        Rc::clone(&interner),
+                        unused_nonterminals,
+                    )
+                })
                 .collect();
 
             if children == new_children {
@@ -1102,15 +1207,23 @@ fn do_get_nonterm_refs(arena: &[Expr], expr_id: ExprId, refs: &mut UstrMap<Human
     }
 }
 
-fn get_nonterm_refs(arena: &[Expr], expr_id: ExprId) -> UstrMap<HumanSpan> {
-    let mut result: UstrMap<HumanSpan> = Default::default();
-    do_get_nonterm_refs(arena, expr_id, &mut result);
-    result
+fn get_nonterm_refs(
+    arena: &[Expr],
+    expr_id: ExprId,
+    interner: Rc<RefCell<Interner>>,
+) -> StrIdMap<HumanSpan> {
+    let mut raw: UstrMap<HumanSpan> = Default::default();
+    do_get_nonterm_refs(arena, expr_id, &mut raw);
+    // Temporary Stage 2 shim until Expr::NontermRef uses StrId
+    let mut interner = interner.borrow_mut();
+    raw.into_iter()
+        .map(|(name, span)| (interner.intern(name.as_str()), span))
+        .collect()
 }
 
-fn get_not_depended_on_nonterminals(dependency_graph: &UstrMap<UstrMap<HumanSpan>>) -> UstrSet {
+fn get_not_depended_on_nonterminals(dependency_graph: &StrIdMap<StrIdMap<HumanSpan>>) -> StrIdSet {
     let num_depending_nonterminals = {
-        let mut num_depending_nonterminals: UstrMap<usize> =
+        let mut num_depending_nonterminals: StrIdMap<usize> =
             dependency_graph.keys().map(|vertex| (*vertex, 0)).collect();
         for (_, nonterminal_depependencies) in dependency_graph.iter() {
             for dep in nonterminal_depependencies.keys() {
@@ -1120,7 +1233,7 @@ fn get_not_depended_on_nonterminals(dependency_graph: &UstrMap<UstrMap<HumanSpan
         num_depending_nonterminals
     };
 
-    let vertices_without_incoming_edges: UstrSet = num_depending_nonterminals
+    let vertices_without_incoming_edges: StrIdSet = num_depending_nonterminals
         .into_iter()
         .filter(|(_, indegree)| *indegree == 0)
         .map(|(vertex, _)| vertex)
@@ -1130,14 +1243,14 @@ fn get_not_depended_on_nonterminals(dependency_graph: &UstrMap<UstrMap<HumanSpan
 }
 
 fn traverse_nonterminal_dependencies_dfs(
-    vertex: Ustr,
-    graph: &UstrMap<UstrMap<HumanSpan>>,
-    path: &mut Vec<(Ustr, HumanSpan)>,
-    visited: &mut UstrSet,
-    result: &mut Vec<Ustr>,
+    vertex: StrId,
+    graph: &StrIdMap<StrIdMap<HumanSpan>>,
+    path: &mut Vec<(StrId, HumanSpan)>,
+    visited: &mut StrIdSet,
+    result: &mut Vec<StrId>,
 ) -> Result<()> {
     visited.insert(vertex);
-    let dummy = UstrMap::default();
+    let dummy = StrIdMap::default();
     for (child, span) in graph.get(&vertex).unwrap_or(&dummy) {
         if path.iter().any(|(chld, _)| chld == child) {
             path.push((vertex, *span));
@@ -1160,22 +1273,23 @@ fn traverse_nonterminal_dependencies_dfs(
 // nonterminals.
 fn get_nonterminals_resolution_order(
     arena: &[Expr],
-    nonterminal_definitions: &UstrMap<NontermDefn>,
-) -> Result<Vec<Ustr>> {
+    nonterminal_definitions: &StrIdMap<NontermDefn>,
+    interner: Rc<RefCell<Interner>>,
+) -> Result<Vec<StrId>> {
     if nonterminal_definitions.is_empty() {
         return Ok(Vec::default());
     }
 
-    let mut dependency_graph: UstrMap<UstrMap<HumanSpan>> = Default::default();
+    let mut dependency_graph: StrIdMap<StrIdMap<HumanSpan>> = Default::default();
     for (varname, defn) in nonterminal_definitions {
-        let mut refs = get_nonterm_refs(arena, defn.rhs_expr_id);
+        let mut refs = get_nonterm_refs(arena, defn.rhs_expr_id, Rc::clone(&interner));
         refs.retain(|var, _| nonterminal_definitions.contains_key(var));
         dependency_graph.insert(*varname, refs);
     }
 
-    let mut visited: UstrSet = Default::default();
-    let mut result: Vec<Ustr> = Default::default();
-    let mut path: Vec<(Ustr, HumanSpan)> = Default::default();
+    let mut visited: StrIdSet = Default::default();
+    let mut result: Vec<StrId> = Default::default();
+    let mut path: Vec<(StrId, HumanSpan)> = Default::default();
 
     let not_depended_on_vars = get_not_depended_on_nonterminals(&dependency_graph);
     if not_depended_on_vars.is_empty() {
@@ -1224,44 +1338,50 @@ fn get_nonterminals_resolution_order(
     Ok(result)
 }
 
-fn make_builtin_specializations(shell: Shell) -> UstrMap<BuiltinSpec> {
-    let mut specializations: UstrMap<BuiltinSpec> = Default::default();
+fn make_builtin_specializations(
+    shell: Shell,
+    interner: Rc<RefCell<Interner>>,
+) -> StrIdMap<BuiltinSpec> {
+    let mut specializations: StrIdMap<BuiltinSpec> = Default::default();
+    let mut interner = interner.borrow_mut();
 
     let path_spec = match shell {
         Shell::Bash => BuiltinSpec {
-            cmd: ustr(r#"compgen -A file -- "$1""#),
+            cmd: interner.intern(r#"compgen -A file -- "$1""#),
         },
         Shell::Fish => BuiltinSpec {
-            cmd: ustr(r#"__fish_complete_path "$argv[1]""#),
+            cmd: interner.intern(r#"__fish_complete_path "$argv[1]""#),
         },
         Shell::Zsh => BuiltinSpec {
-            cmd: ustr(r#"_path_files"#),
+            cmd: interner.intern(r#"_path_files"#),
         },
         Shell::Pwsh => BuiltinSpec {
             // Preserve directory prefix: extract parent dir from prefix and join it back with filename
-            cmd: ustr(r#"Get-ChildItem | ForEach-Object { $_.Name }"#),
-        },
-    };
-    specializations.entry(ustr("PATH")).insert_entry(path_spec);
-
-    let directory_spec = match shell {
-        Shell::Bash => BuiltinSpec {
-            cmd: ustr(r#"compgen -A directory -- "$1""#),
-        },
-        Shell::Fish => BuiltinSpec {
-            cmd: ustr(r#"__fish_complete_directories "$argv[1]""#),
-        },
-        Shell::Zsh => BuiltinSpec {
-            cmd: ustr(r#"_path_files -/"#),
-        },
-        Shell::Pwsh => BuiltinSpec {
-            // Preserve directory prefix: extract parent dir from prefix and join it back with dirname
-            cmd: ustr(r#"Get-ChildItem -Directory | ForEach-Object { $_.Name }"#),
+            cmd: interner.intern(r#"Get-ChildItem | ForEach-Object { $_.Name }"#),
         },
     };
     specializations
-        .entry(ustr("DIRECTORY"))
-        .insert_entry(directory_spec);
+        .entry(interner.intern("PATH"))
+        .insert(path_spec);
+
+    let directory_spec = match shell {
+        Shell::Bash => BuiltinSpec {
+            cmd: interner.intern(r#"compgen -A directory -- "$1""#),
+        },
+        Shell::Fish => BuiltinSpec {
+            cmd: interner.intern(r#"__fish_complete_directories "$argv[1]""#),
+        },
+        Shell::Zsh => BuiltinSpec {
+            cmd: interner.intern(r#"_path_files -/"#),
+        },
+        Shell::Pwsh => BuiltinSpec {
+            // Preserve directory prefix: extract parent dir from prefix and join it back with dirname
+            cmd: interner.intern(r#"Get-ChildItem -Directory | ForEach-Object { $_.Name }"#),
+        },
+    };
+    specializations
+        .entry(interner.intern("DIRECTORY"))
+        .insert(directory_spec);
 
     specializations
 }
@@ -1277,24 +1397,29 @@ pub mod tests {
     #[test]
     fn nonterminal_resolution_order_detects_trivial_cycle() {
         let mut arena: Vec<Expr> = vec![];
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (foo, bar) = {
+            let mut interner = interner.borrow_mut();
+            (interner.intern("FOO"), interner.intern("BAR"))
+        };
         let foo_expr = Expr::nontermref("BAR");
         let foo_id = alloc(&mut arena, foo_expr);
         let bar_expr = Expr::nontermref("FOO");
         let bar_id = alloc(&mut arena, bar_expr);
-        let nonterminal_definitions = UstrMap::from_iter([
+        let nonterminal_definitions = StrIdMap::from_iter([
             (
-                ustr("FOO"),
+                foo,
                 NontermDefn {
-                    lhs_name: ustr("FOO"),
+                    lhs_name: foo,
                     lhs_span: HumanSpan::default(),
                     shell: None,
                     rhs_expr_id: foo_id,
                 },
             ),
             (
-                ustr("BAR"),
+                bar,
                 NontermDefn {
-                    lhs_name: ustr("BAR"),
+                    lhs_name: bar,
                     lhs_span: HumanSpan::default(),
                     shell: None,
                     rhs_expr_id: bar_id,
@@ -1302,7 +1427,7 @@ pub mod tests {
             ),
         ]);
         assert!(matches!(
-            get_nonterminals_resolution_order(&arena, &nonterminal_definitions),
+            get_nonterminals_resolution_order(&arena, &nonterminal_definitions, interner),
             Err(Error::NonterminalDefinitionsCycle(_))
         ));
     }
@@ -1310,24 +1435,29 @@ pub mod tests {
     #[test]
     fn nonterminal_resolution_order_detects_simple_cycle() {
         let mut arena: Vec<Expr> = vec![];
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (foo, bar) = {
+            let mut interner = interner.borrow_mut();
+            (interner.intern("FOO"), interner.intern("BAR"))
+        };
         let foo_expr = Expr::nontermref("BAR");
         let foo_id = alloc(&mut arena, foo_expr);
         let bar_expr = Expr::nontermref("BAR");
         let bar_id = alloc(&mut arena, bar_expr);
-        let nonterminal_definitions = UstrMap::from_iter([
+        let nonterminal_definitions = StrIdMap::from_iter([
             (
-                ustr("FOO"),
+                foo,
                 NontermDefn {
-                    lhs_name: ustr("FOO"),
+                    lhs_name: foo,
                     lhs_span: HumanSpan::default(),
                     shell: None,
                     rhs_expr_id: foo_id,
                 },
             ),
             (
-                ustr("BAR"),
+                bar,
                 NontermDefn {
-                    lhs_name: ustr("BAR"),
+                    lhs_name: bar,
                     lhs_span: HumanSpan::default(),
                     shell: None,
                     rhs_expr_id: bar_id,
@@ -1335,7 +1465,7 @@ pub mod tests {
             ),
         ]);
         assert!(matches!(
-            &get_nonterminals_resolution_order(&arena, &nonterminal_definitions),
+            &get_nonterminals_resolution_order(&arena, &nonterminal_definitions, interner),
             Err(Error::NonterminalDefinitionsCycle(_))
         ));
     }
@@ -1343,6 +1473,15 @@ pub mod tests {
     #[test]
     fn computes_nonterminals_resolution_order() {
         let mut arena: Vec<Expr> = vec![];
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let (when, foo, option) = {
+            let mut interner = interner.borrow_mut();
+            (
+                interner.intern("WHEN"),
+                interner.intern("FOO"),
+                interner.intern("OPTION"),
+            )
+        };
         let always_id = alloc(&mut arena, Expr::term("always"));
         let never_id = alloc(&mut arena, Expr::term("never"));
         let auto_id = alloc(&mut arena, Expr::term("auto"));
@@ -1363,29 +1502,29 @@ pub mod tests {
                 span: Default::default(),
             },
         );
-        let nonterminal_definitions = UstrMap::from_iter([
+        let nonterminal_definitions = StrIdMap::from_iter([
             (
-                ustr("WHEN"),
+                when,
                 NontermDefn {
-                    lhs_name: ustr("WHEN"),
+                    lhs_name: when,
                     lhs_span: HumanSpan::default(),
                     shell: None,
                     rhs_expr_id: when_id,
                 },
             ),
             (
-                ustr("FOO"),
+                foo,
                 NontermDefn {
-                    lhs_name: ustr("FOO"),
+                    lhs_name: foo,
                     lhs_span: HumanSpan::default(),
                     shell: None,
                     rhs_expr_id: foo_id,
                 },
             ),
             (
-                ustr("OPTION"),
+                option,
                 NontermDefn {
-                    lhs_name: ustr("OPTION"),
+                    lhs_name: option,
                     lhs_span: HumanSpan::default(),
                     shell: None,
                     rhs_expr_id: option_id,
@@ -1393,8 +1532,9 @@ pub mod tests {
             ),
         ]);
         assert_eq!(
-            get_nonterminals_resolution_order(&arena, &nonterminal_definitions).unwrap(),
-            vec![ustr("FOO"), ustr("OPTION")]
+            get_nonterminals_resolution_order(&arena, &nonterminal_definitions, interner)
+                .unwrap(),
+            vec![foo, option]
         );
     }
 
@@ -1431,7 +1571,7 @@ ls <FILE>;
             } => (head, expr),
             _ => panic!("Expected CallVariant"),
         };
-        assert_eq!(*head, ustr("ls"));
+        assert_eq!(g.interner.borrow().lookup(*head), "ls");
         let expected_expr1_id = alloc(&mut g.arena, Expr::nontermref("FILE"));
         assert!(teq(*expr_id, expected_expr1_id, &g.arena));
 
@@ -1444,8 +1584,11 @@ ls <FILE>;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("FILE"));
-        assert_eq!(shell.unwrap().0, "bash");
+        {
+            let interner = g.interner.borrow();
+            assert_eq!(interner.lookup(*symbol), "FILE");
+            assert_eq!(interner.lookup(shell.unwrap().0), "bash");
+        }
         let expected_expr2_id = alloc(
             &mut g.arena,
             Command {
@@ -1466,8 +1609,11 @@ ls <FILE>;
             }) => (symbol, shell, expr),
             _ => panic!("Expected NonterminalDefinition"),
         };
-        assert_eq!(*symbol, ustr("FILE"));
-        assert_eq!(shell.unwrap().0, "fish");
+        {
+            let interner = g.interner.borrow();
+            assert_eq!(interner.lookup(*symbol), "FILE");
+            assert_eq!(interner.lookup(shell.unwrap().0), "fish");
+        }
         let expected_expr3_id = alloc(
             &mut g.arena,
             Command {
