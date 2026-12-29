@@ -10,8 +10,7 @@ use crate::intern::{Interner, StrId};
 use crate::signature;
 use crate::tables::CompletionTransitions;
 use crate::tables::{LookupTables, MatchTransitions, get_lookup_tables};
-use hashbrown::HashMap;
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 
 // Array indexes in ZSH start from 1 (!)
@@ -651,7 +650,7 @@ pub fn write_completion_script<W: Write>(buffer: &mut W, command: &str, dfa: &DF
     let id_from_dfa = dfa.get_subwords(ARRAY_START as usize);
     if needs_subwords_code {
         let tables_from_id = {
-            let mut lookup_tables: HashMap<usize, LookupTables> = Default::default();
+            let mut lookup_tables: IndexMap<usize, LookupTables> = Default::default();
             for (dfaid, id) in &id_from_dfa {
                 let subdfa = dfa.subdfas.lookup(*dfaid);
                 let tables = get_lookup_tables(

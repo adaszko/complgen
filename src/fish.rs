@@ -6,7 +6,6 @@ use crate::dfa::DFA;
 use crate::intern::{Interner, StrId};
 use crate::tables::{CompletionTransitions, LookupTables, MatchTransitions, get_lookup_tables};
 use crate::{Result, signature};
-use hashbrown::HashMap;
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 
@@ -648,7 +647,7 @@ end
     let id_from_dfa = dfa.get_subwords(ARRAY_START as usize);
     if needs_subwords_code {
         let tables_from_id = {
-            let mut lookup_tables: HashMap<usize, LookupTables> = Default::default();
+            let mut lookup_tables: IndexMap<usize, LookupTables> = Default::default();
             for (dfaid, id) in &id_from_dfa {
                 let subdfa = dfa.subdfas.lookup(*dfaid);
                 let tables = get_lookup_tables(

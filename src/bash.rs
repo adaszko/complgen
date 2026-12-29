@@ -10,7 +10,7 @@ use crate::tables::CompletionTransitions;
 use crate::tables::LookupTables;
 use crate::tables::MatchTransitions;
 use crate::tables::get_lookup_tables;
-use hashbrown::HashMap;
+use indexmap::IndexMap;
 use itertools::Itertools;
 
 // Bash array indexes start at 0.
@@ -430,7 +430,7 @@ fi
     let id_from_dfa = dfa.get_subwords(ARRAY_START as usize);
     if needs_subwords_code {
         let tables_from_id = {
-            let mut lookup_tables: HashMap<usize, LookupTables> = Default::default();
+            let mut lookup_tables: IndexMap<usize, LookupTables> = Default::default();
             for (dfaid, id) in &id_from_dfa {
                 let subdfa = dfa.subdfas.lookup(*dfaid);
                 let tables = get_lookup_tables(
