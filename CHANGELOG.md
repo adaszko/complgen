@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
  * Faster DFA minimization
  * Faster DFA construction
+ * Faster regex processing
+ * DFA states are numbered in the order of discovery, so generated scripts may differ textually
 
 ## 0.11.0
 ### Changed

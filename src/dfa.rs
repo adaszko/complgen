@@ -1,8 +1,8 @@
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use indexmap::{IndexMap, IndexSet};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::{collections::BTreeSet, hash::Hash, io::Write, rc::Rc};
+use std::{hash::Hash, io::Write, rc::Rc};
 
 use roaring::{MultiOps, RoaringBitmap};
 
@@ -286,14 +286,6 @@ fn dfa_from_regex(
     subword_regexes: &RegexInternPool,
     mut subdfas: DFAInternPool,
 ) -> Result<DFA> {
-    let mut unallocated_state_id = FIRST_STATE_ID;
-    let combined_starting_state: BTreeSet<Position> = BTreeSet::from_iter(regex.firstpos());
-    let combined_starting_state_id = unallocated_state_id;
-    unallocated_state_id += 1;
-
-    let mut state_id_from_set_of_positions: IndexMap<BTreeSet<Position>, StateId> =
-        IndexMap::from_iter([(combined_starting_state.clone(), combined_starting_state_id)]);
-
     let mut subwords_cache: HashMap<RegexId, DFAId> = Default::default();
 
     let followpos = regex.followpos();
@@ -308,64 +300,76 @@ fn dfa_from_regex(
         (inputs, input_id_from_position)
     };
 
-    let mut transitions: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
-    let mut unmarked_states: HashSet<BTreeSet<Position>> = Default::default();
-    unmarked_states.insert(combined_starting_state.clone());
-    let mut state_positions: Vec<(InpId, Position)> = Default::default();
-    while let Some(state) = unmarked_states.iter().next() {
-        let combined_state = state.clone();
-        unmarked_states.remove(&combined_state);
-        let from_combined_state_id = *state_id_from_set_of_positions.get(&combined_state).unwrap();
-        let state_transitions = transitions.entry(from_combined_state_id).or_default();
+    // Every state is a sorted set of positions.  Its id is its index here, offset by
+    // `FIRST_STATE_ID`.  States get processed in the order of their ids.
+    let mut states: IndexSet<Vec<Position>> = Default::default();
+    let state_id_from_index = |index: usize| FIRST_STATE_ID + index as StateId;
+    let starting_state = {
+        let (index, _) = states.insert_full(regex.firstpos().iter().collect());
+        state_id_from_index(index)
+    };
 
+    // Ids of states consisting of exactly the positions following the given one
+    let mut follow_state_id_from_position: Vec<Option<StateId>> =
+        vec![None; input_id_from_position.len()];
+
+    let mut transitions: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
+    // Positions of the state being processed, paired with their inputs and grouped by input.
+    // Each group yields one outgoing transition.  Reused across states to avoid reallocating.
+    let mut state_positions: Vec<(InpId, Position)> = Default::default();
+    let mut from_index = 0;
+    while let Some(positions) = states.get_index(from_index) {
         // The endmarker position has no input
         state_positions.clear();
-        state_positions.extend(combined_state.iter().filter_map(|pos| {
+        state_positions.extend(positions.iter().filter_map(|pos| {
             let input_id = input_id_from_position.get(*pos as usize)?;
             Some((*input_id, *pos))
         }));
         // States are numbered in the order of inputs leading to them
         state_positions.sort_unstable_by_key(|(input_id, pos)| (input_id.0, *pos));
 
+        let state_transitions = transitions
+            .entry(state_id_from_index(from_index))
+            .or_default();
         for same_input in state_positions.chunk_by(|left, right| left.0 == right.0) {
-            let inp_id = same_input[0].0;
+            let (input_id, first_pos) = same_input[0];
+            let is_single_position = same_input.len() == 1;
+            if is_single_position
+                && let Some(to) = follow_state_id_from_position[first_pos as usize]
+            {
+                state_transitions.insert(input_id, to);
+                continue;
+            }
+
             let mut set_of_positions = RoaringBitmap::new();
             for (_, pos) in same_input {
                 if let Some(positions) = followpos.get(pos) {
                     set_of_positions |= positions;
                 }
             }
-            if !set_of_positions.is_empty() {
-                let set_of_positions = BTreeSet::from_iter(set_of_positions);
-                if !state_id_from_set_of_positions.contains_key(&set_of_positions) {
-                    state_id_from_set_of_positions
-                        .insert(set_of_positions.clone(), unallocated_state_id);
-                    unallocated_state_id += 1;
-                    unmarked_states.insert(set_of_positions.clone());
-                }
-                let to_combined_state_id = state_id_from_set_of_positions
-                    .get(&set_of_positions)
-                    .unwrap();
-                state_transitions.insert(inp_id, *to_combined_state_id);
+            if set_of_positions.is_empty() {
+                continue;
             }
+            let (to_index, _) = states.insert_full(set_of_positions.iter().collect());
+            let to = state_id_from_index(to_index);
+            if is_single_position {
+                follow_state_id_from_position[first_pos as usize] = Some(to);
+            }
+            state_transitions.insert(input_id, to);
         }
+        from_index += 1;
     }
 
     // The accepting states are those containing the position for the endmarker symbol #.
-    let accepting_states: RoaringBitmap = {
-        let mut accepting_states = RoaringBitmap::default();
-        for (combined_state, state_id) in &state_id_from_set_of_positions {
-            if combined_state.contains(&regex.endmarker_position) {
-                accepting_states.insert(*state_id);
-            }
-        }
-        accepting_states
-    };
+    let accepting_states: RoaringBitmap = states
+        .iter()
+        .enumerate()
+        .filter(|(_, positions)| positions.binary_search(&regex.endmarker_position).is_ok())
+        .map(|(index, _)| state_id_from_index(index))
+        .collect();
 
     let result = DFA {
-        starting_state: *state_id_from_set_of_positions
-            .get(&combined_starting_state)
-            .unwrap(),
+        starting_state,
         transitions,
         accepting_states,
         inputs,
@@ -1496,6 +1500,7 @@ impl DFA {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeSet;
     use std::ops::Rem;
     use std::rc::Rc;
 

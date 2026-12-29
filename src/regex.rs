@@ -200,6 +200,20 @@ fn do_lastpos(re: &RegexNode, arena: &[RegexNode], result: &mut RoaringBitmap) {
     }
 }
 
+// Makes each of `heads` follow each of `tails`.
+fn add_followpos(
+    tails: &RoaringBitmap,
+    heads: &RoaringBitmap,
+    result: &mut BTreeMap<Position, RoaringBitmap>,
+) {
+    if heads.is_empty() {
+        return;
+    }
+    for tail in tails {
+        *result.entry(tail).or_default() |= heads;
+    }
+}
+
 fn do_followpos(
     re: &RegexNode,
     arena: &[RegexNode],
@@ -223,22 +237,16 @@ fn do_followpos(
                 do_followpos(child, arena, result);
             }
 
-            for i in 0..children.len() {
-                let left = &arena[children[i]];
-                let mut j = i + 1;
-                let mut heads = RoaringBitmap::default();
-                while j < children.len() {
-                    let right = &arena[children[j]];
-                    heads |= right.firstpos(arena);
-                    if !right.nullable(arena) {
-                        break;
-                    }
-                    j += 1;
-                }
-                for tail in left.lastpos(arena) {
-                    for head in &heads {
-                        result.entry(tail).or_default().insert(head);
-                    }
+            // Positions that can come right after the current child
+            let mut heads = RoaringBitmap::default();
+            for child_id in children.iter().rev() {
+                let child = &arena[*child_id];
+                add_followpos(&child.lastpos(arena), &heads, result);
+                let first = child.firstpos(arena);
+                if child.nullable(arena) {
+                    heads |= first;
+                } else {
+                    heads = first;
                 }
             }
         }
@@ -246,11 +254,7 @@ fn do_followpos(
             let subregex = &arena[*subregexid];
             let first = subregex.firstpos(arena);
             let last = subregex.lastpos(arena);
-            for i in last {
-                for j in &first {
-                    result.entry(i).or_default().insert(j);
-                }
-            }
+            add_followpos(&last, &first, result);
         }
         RegexNode::EndMarker(_) => {}
     }
