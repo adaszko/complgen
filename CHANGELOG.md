@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  * Faster DFA minimization
  * Faster DFA construction
  * Faster regex processing
+ * If there are multiple ambiguous subwords in a grammar, the first one in the grammar order is reported
  * DFA states are numbered in the order of discovery, so generated scripts may differ textually
 
 ## 0.11.0

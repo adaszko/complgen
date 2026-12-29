@@ -829,80 +829,35 @@ impl Regex {
         Ok(())
     }
 
-    fn check_ambiguous_inputs_tail_only_subword(
-        &self,
-        firstpos: &RoaringBitmap,
-        followpos: &BTreeMap<Position, RoaringBitmap>,
-    ) -> Result<()> {
+    fn check_ambiguous_inputs_tail_only_subword(&self) -> Result<()> {
         let mut visited: RoaringBitmap = Default::default();
         visited.insert(self.endmarker_position);
-        self.do_check_ambiguous_inputs_tail_only_subword(firstpos, followpos, None, &mut visited)
-    }
-
-    fn check_subwords(
-        &self,
-        firstpos: &RoaringBitmap,
-        followpos: &BTreeMap<Position, RoaringBitmap>,
-        subword_regex_pool: &RegexInternPool,
-        visited: &mut RoaringBitmap,
-        checked_subword_regexes: &mut RoaringBitmap,
-    ) -> Result<()> {
-        let subword_regexes: Vec<RegexId> = firstpos
-            .iter()
-            .filter(|pos| *pos != self.endmarker_position)
-            .map(|pos| self.input_from_position[pos as usize].clone())
-            .filter_map(|input| match input {
-                RegexInput::Literal { .. } => None,
-                RegexInput::Nonterminal { .. } => None,
-                RegexInput::Command { .. } => None,
-                RegexInput::Subword {
-                    subword_regex_id, ..
-                } => Some(subword_regex_id),
-            })
-            .filter(|subword_regex_id| !checked_subword_regexes.contains(subword_regex_id.0 as u32))
-            .collect();
-
-        for subword_regex_id in subword_regexes {
-            let subword_regex = subword_regex_pool.lookup(subword_regex_id);
-            let subword_firstpos = RoaringBitmap::from_iter(&subword_regex.firstpos());
-            let subword_followpos = subword_regex.followpos();
-            subword_regex
-                .check_ambiguous_inputs_tail_only_subword(&subword_firstpos, subword_followpos)?;
-            checked_subword_regexes.insert(subword_regex_id.0 as u32);
-        }
-
-        for pos in firstpos {
-            if visited.contains(pos) {
-                continue;
-            }
-            let Some(follow) = followpos.get(&pos) else {
-                continue;
-            };
-            visited.insert(pos);
-            self.check_subwords(
-                follow,
-                followpos,
-                subword_regex_pool,
-                visited,
-                checked_subword_regexes,
-            )?;
-        }
-        Ok(())
+        self.do_check_ambiguous_inputs_tail_only_subword(
+            &self.firstpos(),
+            self.followpos(),
+            None,
+            &mut visited,
+        )
     }
 
     pub(crate) fn check_ambiguities(&self, subword_regexes: &RegexInternPool) -> Result<()> {
-        let firstpos = RoaringBitmap::from_iter(&self.firstpos());
-        let followpos = self.followpos();
-        let mut visited: RoaringBitmap = Default::default();
-        visited.insert(self.endmarker_position);
         let mut checked_subword_regexes: RoaringBitmap = Default::default();
-        self.check_subwords(
-            &firstpos,
-            followpos,
-            subword_regexes,
-            &mut visited,
-            &mut checked_subword_regexes,
-        )?;
+        for input in &self.input_from_position {
+            match input {
+                RegexInput::Subword {
+                    subword_regex_id, ..
+                } => {
+                    if checked_subword_regexes.insert(subword_regex_id.0 as u32) {
+                        subword_regexes
+                            .lookup(*subword_regex_id)
+                            .check_ambiguous_inputs_tail_only_subword()?;
+                    }
+                }
+                RegexInput::Literal { .. }
+                | RegexInput::Nonterminal { .. }
+                | RegexInput::Command { .. } => {}
+            }
+        }
         Ok(())
     }
 
