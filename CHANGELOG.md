@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
  * Faster DFA minimization
+ * Faster DFA construction
 
 ## 0.11.0
 ### Changed

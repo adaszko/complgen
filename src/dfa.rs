@@ -250,13 +250,6 @@ impl InpInternPool {
     fn elems(&self) -> impl Iterator<Item = &Inp> {
         self.store.iter()
     }
-
-    fn pairs(&self) -> impl Iterator<Item = (InpId, &Inp)> {
-        self.store
-            .iter()
-            .enumerate()
-            .map(|(i, inp)| (InpId(i as _), inp))
-    }
 }
 
 impl FromIterator<Inp> for InpInternPool {
@@ -304,31 +297,41 @@ fn dfa_from_regex(
     let mut subwords_cache: HashMap<RegexId, DFAId> = Default::default();
 
     let followpos = regex.followpos();
-    let inputs = {
+    let (inputs, input_id_from_position) = {
         let mut inputs = InpInternPool::default();
+        let mut input_id_from_position: Vec<InpId> =
+            Vec::with_capacity(regex.input_from_position.len());
         for input in &regex.input_from_position {
             let inp = Inp::from_input(input, subword_regexes, &mut subdfas, &mut subwords_cache)?;
-            inputs.intern(inp);
+            input_id_from_position.push(inputs.intern(inp));
         }
-        inputs
+        (inputs, input_id_from_position)
     };
 
     let mut transitions: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
     let mut unmarked_states: HashSet<BTreeSet<Position>> = Default::default();
     unmarked_states.insert(combined_starting_state.clone());
+    let mut state_positions: Vec<(InpId, Position)> = Default::default();
     while let Some(state) = unmarked_states.iter().next() {
         let combined_state = state.clone();
         unmarked_states.remove(&combined_state);
         let from_combined_state_id = *state_id_from_set_of_positions.get(&combined_state).unwrap();
         let state_transitions = transitions.entry(from_combined_state_id).or_default();
-        for (inp_id, inp) in inputs.pairs() {
+
+        // The endmarker position has no input
+        state_positions.clear();
+        state_positions.extend(combined_state.iter().filter_map(|pos| {
+            let input_id = input_id_from_position.get(*pos as usize)?;
+            Some((*input_id, *pos))
+        }));
+        // States are numbered in the order of inputs leading to them
+        state_positions.sort_unstable_by_key(|(input_id, pos)| (input_id.0, *pos));
+
+        for same_input in state_positions.chunk_by(|left, right| left.0 == right.0) {
+            let inp_id = same_input[0].0;
             let mut set_of_positions = RoaringBitmap::new();
-            for pos in &combined_state {
-                if let Some(input) = regex.input_from_position.get(*pos as usize)
-                    && Inp::from_input(input, subword_regexes, &mut subdfas, &mut subwords_cache)?
-                        == *inp
-                    && let Some(positions) = followpos.get(pos)
-                {
+            for (_, pos) in same_input {
+                if let Some(positions) = followpos.get(pos) {
                     set_of_positions |= positions;
                 }
             }
