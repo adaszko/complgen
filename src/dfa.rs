@@ -10,9 +10,7 @@ use crate::intern::{Interner, StrId};
 use crate::regex::{Position, Regex, RegexId, RegexInput, RegexInternPool};
 use crate::{CommandId, Error, LiteralId, Result, StateId};
 
-// Every state in a DFA is formally defined to have a transition on *every* input symbol.  In
-// our applications that's not the case, so we add artificial transitions to a special, designated
-// "dead" state.  Otherwise the minimization algorithm doesn't work as intended.
+// Missing transitions implicitly lead to a special, designated "dead" state.
 pub const DEAD_STATE_ID: StateId = 0;
 pub const FIRST_STATE_ID: StateId = 1;
 
@@ -669,9 +667,6 @@ fn do_minimize(dfa: DFA) -> DFA {
                     worklist.insert(states_to_remove_intern_id);
                 } else {
                     worklist.insert(remaining_states_intern_id);
-                }
-                if group_id == intern_id {
-                    break;
                 }
             }
         }
@@ -1894,6 +1889,22 @@ mod tests {
     }
 
     #[test]
+    fn minimization_bug() {
+        const INPUT: &str = "cmd (a a a [b] [a])...;";
+        let g = Grammar::parse(INPUT).map_err(|e| e.to_string()).unwrap();
+        let vg = ValidGrammar::from_grammar(g, Shell::Bash).unwrap();
+        let mut subword_regexes = RegexInternPool::default();
+        let regex = Regex::from_valid_grammar(&vg, &mut subword_regexes).unwrap();
+        let dfa =
+            DFA::from_regex_lenient(regex, &subword_regexes, DFAInternPool::default()).unwrap();
+        let minimized = dfa.clone().minimize();
+
+        let words = ["a", "a", "a", "a", "a", "a", "a", "a"];
+        assert!(dfa.accepts(&words).unwrap());
+        assert!(minimized.accepts(&words).unwrap());
+    }
+
+    #[test]
     fn engineering_a_compiler_book_dfa_minimization_example() {
         let interner = Rc::new(RefCell::new(Interner::default()));
         let mut inputs: InpInternPool = Default::default();
@@ -1946,5 +1957,114 @@ foo DUPLICATED_TERM;
             dfa.interner.borrow().lookup(transitions[0].0),
             "DUPLICATED_TERM"
         );
+    }
+
+    // Makes a DFA out of `(from, input, to)` triples.
+    fn make_dfa(
+        starting_state: StateId,
+        transitions: &[(StateId, usize, StateId)],
+        accepting_states: &[StateId],
+    ) -> DFA {
+        let interner = Rc::new(RefCell::new(Interner::default()));
+        let mut inputs: InpInternPool = Default::default();
+        let mut result: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
+        for (from, input, to) in transitions {
+            let input_id = inputs.intern(Inp::literal(&input.to_string(), Rc::clone(&interner)));
+            result.entry(*from).or_default().insert(input_id, *to);
+        }
+        DFA {
+            starting_state,
+            transitions: result,
+            accepting_states: RoaringBitmap::from_iter(accepting_states),
+            inputs,
+            subdfas: DFAInternPool::default(),
+            interner,
+        }
+    }
+
+    // Produces DFAs that consist solely of states that are both
+    // reachable from the starting state and able to reach an accepting state.
+    fn arb_dfa(max_states: StateId, max_inputs: usize) -> impl Strategy<Value = DFA> {
+        (2..=max_states, 1..=max_inputs)
+            .prop_flat_map(|(num_states, num_inputs)| {
+                let target = proptest::option::weighted(0.7, 1..=num_states);
+                (
+                    proptest::collection::vec(
+                        proptest::collection::vec(target, num_inputs),
+                        num_states as usize,
+                    ),
+                    proptest::collection::vec(proptest::bool::weighted(0.3), num_states as usize),
+                )
+            })
+            .prop_filter_map("empty language", |(targets, accepting)| {
+                let mut transitions: Vec<(StateId, usize, StateId)> = Default::default();
+                for (from, tos) in (1..).zip(&targets) {
+                    for (input, to) in tos.iter().enumerate() {
+                        transitions.extend(to.map(|to| (from, input, to)));
+                    }
+                }
+                let accepting: Vec<StateId> = (1..)
+                    .zip(accepting)
+                    .filter_map(|(state, is_accepting)| is_accepting.then_some(state))
+                    .collect();
+
+                let mut reachable = BTreeSet::from([1]);
+                let mut productive = BTreeSet::from_iter(accepting.iter().copied());
+                for _ in 0..targets.len() {
+                    for (from, _, to) in &transitions {
+                        if reachable.contains(from) {
+                            reachable.insert(*to);
+                        }
+                        if productive.contains(to) {
+                            productive.insert(*from);
+                        }
+                    }
+                }
+                let is_useful =
+                    |state: &StateId| reachable.contains(state) && productive.contains(state);
+                if !is_useful(&1) {
+                    return None;
+                }
+
+                transitions.retain(|(from, _, to)| is_useful(from) && is_useful(to));
+                let accepting: Vec<StateId> = accepting.into_iter().filter(is_useful).collect();
+                Some(make_dfa(1, &transitions, &accepting))
+            })
+    }
+
+    // Walks both DFAs in lockstep, checking they agree on every input sequence.
+    fn accept_same_language(left: &DFA, right: &DFA) -> bool {
+        let step = |dfa: &DFA, state: Option<StateId>, input: InpId| -> Option<StateId> {
+            dfa.transitions.get(&state?)?.get(&input).copied()
+        };
+        let is_accepting = |dfa: &DFA, state: Option<StateId>| {
+            state.is_some_and(|state| dfa.accepting_states.contains(state))
+        };
+
+        let start = (Some(left.starting_state), Some(right.starting_state));
+        let mut visited = BTreeSet::from([start]);
+        let mut unvisited = vec![start];
+        while let Some((left_state, right_state)) = unvisited.pop() {
+            if is_accepting(left, left_state) != is_accepting(right, right_state) {
+                return false;
+            }
+            for input in left.inputs.ids() {
+                let next = (
+                    step(left, left_state, input),
+                    step(right, right_state, input),
+                );
+                if visited.insert(next) {
+                    unvisited.push(next);
+                }
+            }
+        }
+        true
+    }
+
+    proptest! {
+        #[test]
+        fn minimization_preserves_language(dfa in arb_dfa(10, 3)) {
+            prop_assert!(accept_same_language(&dfa, &dfa.clone().minimize()));
+        }
     }
 }
