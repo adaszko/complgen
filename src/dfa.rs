@@ -1032,11 +1032,12 @@ impl DFA {
             .map(|(_, input_id, _)| self.get_input(input_id))
     }
 
-    fn iter_transitions_from(&self, from: StateId) -> impl Iterator<Item = (InpId, StateId)> {
-        match self.transitions.get(&from) {
-            Some(transitions) => transitions.clone().into_iter(),
-            None => IndexMap::<InpId, StateId>::default().into_iter(),
-        }
+    fn iter_transitions_from(&self, from: StateId) -> impl Iterator<Item = (InpId, StateId)> + '_ {
+        self.transitions
+            .get(&from)
+            .into_iter()
+            .flatten()
+            .map(|(input, to)| (*input, *to))
     }
 
     pub(crate) fn iter_transitions(&self) -> impl Iterator<Item = (StateId, InpId, StateId)> + '_ {
