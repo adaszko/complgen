@@ -20,7 +20,9 @@ pub struct DFA {
 
     // IndexMap is used to keep complgen deterministic
     // https://github.com/adaszko/complgen/issues/60
-    pub transitions: IndexMap<StateId, IndexMap<InpId, StateId>>,
+    // Accessed only through `iter_transitions*()` and `from_parts()` so that the representation
+    // can change without touching the callers.
+    transitions: IndexMap<StateId, IndexMap<InpId, StateId>>,
     pub accepting_states: RoaringBitmap,
 
     pub inputs: InpInternPool,
@@ -42,6 +44,29 @@ impl std::fmt::Debug for DFA {
 }
 
 impl DFA {
+    // Transitions of each state keep the order they come in.
+    pub(crate) fn from_parts(
+        starting_state: StateId,
+        transitions: impl IntoIterator<Item = (StateId, InpId, StateId)>,
+        accepting_states: RoaringBitmap,
+        inputs: InpInternPool,
+        subdfas: DFAInternPool,
+        interner: Rc<RefCell<Interner>>,
+    ) -> Self {
+        let mut transitions_map: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
+        for (from, input, to) in transitions {
+            transitions_map.entry(from).or_default().insert(input, to);
+        }
+        Self {
+            starting_state,
+            transitions: transitions_map,
+            accepting_states,
+            inputs,
+            subdfas,
+            interner,
+        }
+    }
+
     pub(crate) fn get_input(&self, id: InpId) -> &Inp {
         self.inputs.lookup(id)
     }
@@ -79,11 +104,8 @@ impl Eq for DFA {}
 impl std::hash::Hash for DFA {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.starting_state.hash(state);
-        for (from, tos) in &self.transitions {
-            from.hash(state);
-            for to in tos {
-                to.hash(state);
-            }
+        for transition in self.iter_transitions() {
+            transition.hash(state);
         }
         for elem in &self.accepting_states {
             elem.hash(state);
@@ -313,7 +335,8 @@ fn dfa_from_regex(
     let mut follow_state_id_from_position: Vec<Option<StateId>> =
         vec![None; input_id_from_position.len()];
 
-    let mut transitions: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
+    // `(from, input, to)`, grouped by `from`
+    let mut transitions: Vec<(StateId, InpId, StateId)> = Default::default();
     // Positions of the state being processed, paired with their inputs and grouped by input.
     // Each group yields one outgoing transition.  Reused across states to avoid reallocating.
     let mut state_positions: Vec<(InpId, Position)> = Default::default();
@@ -328,16 +351,14 @@ fn dfa_from_regex(
         // States are numbered in the order of inputs leading to them
         state_positions.sort_unstable_by_key(|(input_id, pos)| (input_id.0, *pos));
 
-        let state_transitions = transitions
-            .entry(state_id_from_index(from_index))
-            .or_default();
+        let from = state_id_from_index(from_index);
         for same_input in state_positions.chunk_by(|left, right| left.0 == right.0) {
             let (input_id, first_pos) = same_input[0];
             let is_single_position = same_input.len() == 1;
             if is_single_position
                 && let Some(to) = follow_state_id_from_position[first_pos as usize]
             {
-                state_transitions.insert(input_id, to);
+                transitions.push((from, input_id, to));
                 continue;
             }
 
@@ -355,7 +376,7 @@ fn dfa_from_regex(
             if is_single_position {
                 follow_state_id_from_position[first_pos as usize] = Some(to);
             }
-            state_transitions.insert(input_id, to);
+            transitions.push((from, input_id, to));
         }
         from_index += 1;
     }
@@ -368,14 +389,14 @@ fn dfa_from_regex(
         .map(|(index, _)| state_id_from_index(index))
         .collect();
 
-    let result = DFA {
+    let result = DFA::from_parts(
         starting_state,
         transitions,
         accepting_states,
         inputs,
         subdfas,
-        interner: regex.interner,
-    };
+        regex.interner,
+    );
 
     Ok(result)
 }
@@ -491,21 +512,6 @@ fn renumber_states(
     );
 
     (new_starting_state, new_transitions, new_accepting_states)
-}
-
-fn hashmap_transitions_from_vec(
-    transitions: &[Transition],
-) -> IndexMap<StateId, IndexMap<InpId, StateId>> {
-    let mut result: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
-
-    for transition in transitions {
-        result
-            .entry(transition.from)
-            .or_default()
-            .insert(transition.input, transition.to);
-    }
-
-    result
 }
 
 // Transitions grouped by the state they lead to.
@@ -718,14 +724,12 @@ fn do_minimize(dfa: DFA) -> DFA {
 
     let transitions = {
         let mut transitions: Vec<Transition> = Default::default();
-        for (from, tos) in &dfa.transitions {
-            for (input, to) in tos {
-                transitions.push(Transition {
-                    from: *from,
-                    to: representative_id_from_state_id[*to as usize],
-                    input: *input,
-                });
-            }
+        for (from, input, to) in dfa.iter_transitions() {
+            transitions.push(Transition {
+                from,
+                to: representative_id_from_state_id[to as usize],
+                input,
+            });
         }
         transitions
     };
@@ -736,15 +740,14 @@ fn do_minimize(dfa: DFA) -> DFA {
         eliminate_nonaccepting_states_without_output_transitions(&transitions, &accepting_states);
     let (starting_state, transitions, accepting_states) =
         renumber_states(starting_state, &transitions, &accepting_states);
-    let transitions = hashmap_transitions_from_vec(&transitions);
-    DFA {
+    DFA::from_parts(
         starting_state,
-        transitions,
+        transitions.iter().map(|t| (t.from, t.input, t.to)),
         accepting_states,
-        inputs: dfa.inputs,
-        subdfas: dfa.subdfas,
-        interner: dfa.interner,
-    }
+        dfa.inputs,
+        dfa.subdfas,
+        dfa.interner,
+    )
 }
 
 pub fn diagnostic_display_input<W: std::fmt::Write>(
@@ -850,44 +853,42 @@ fn do_to_dot<W: Write>(
         writeln!(output, "{indentation}}}")?;
     }
 
-    for (from, tos) in &dfa.transitions {
-        for (input_id, to) in tos {
-            let input = dfa.get_input(*input_id);
-            match input {
-                Inp::Literal { .. } | Inp::Star | Inp::Command { .. } | Inp::Compadd { .. } => {
-                    let label = {
-                        let mut buffer = String::new();
-                        diagnostic_display_input(&mut buffer, input, Rc::clone(&dfa.interner))?;
-                        buffer.replace('\"', "\\\"")
-                    };
+    for (from, input_id, to) in dfa.iter_transitions() {
+        let input = dfa.get_input(input_id);
+        match input {
+            Inp::Literal { .. } | Inp::Star | Inp::Command { .. } | Inp::Compadd { .. } => {
+                let label = {
+                    let mut buffer = String::new();
+                    diagnostic_display_input(&mut buffer, input, Rc::clone(&dfa.interner))?;
+                    buffer.replace('\"', "\\\"")
+                };
+                writeln!(
+                    output,
+                    "{indentation}_{identifiers_prefix}{} -> _{identifiers_prefix}{} [label=\"{}\"];",
+                    from + array_start,
+                    to + array_start,
+                    label
+                )?;
+            }
+            Inp::Subword {
+                subdfa: subdfaid, ..
+            } => {
+                let subdfa = dfa.subdfas.lookup(*subdfaid);
+                let subdfa_id = *id_from_dfa.get(subdfaid).unwrap();
+                let subdfa_identifiers_prefix = &format!("{subdfa_id}_");
+                writeln!(
+                    output,
+                    r#"{indentation}_{identifiers_prefix}{} -> _{subdfa_identifiers_prefix}{} [style="dashed"];"#,
+                    from + array_start,
+                    subdfa.starting_state + array_start
+                )?;
+                for subdfa_accepting_state in &subdfa.accepting_states {
                     writeln!(
                         output,
-                        "{indentation}_{identifiers_prefix}{} -> _{identifiers_prefix}{} [label=\"{}\"];",
-                        from + array_start,
-                        to + array_start,
-                        label
+                        r#"{indentation}_{subdfa_identifiers_prefix}{} -> _{identifiers_prefix}{} [style="dashed"];"#,
+                        subdfa_accepting_state,
+                        to + array_start
                     )?;
-                }
-                Inp::Subword {
-                    subdfa: subdfaid, ..
-                } => {
-                    let subdfa = dfa.subdfas.lookup(*subdfaid);
-                    let subdfa_id = *id_from_dfa.get(subdfaid).unwrap();
-                    let subdfa_identifiers_prefix = &format!("{subdfa_id}_");
-                    writeln!(
-                        output,
-                        r#"{indentation}_{identifiers_prefix}{} -> _{subdfa_identifiers_prefix}{} [style="dashed"];"#,
-                        from + array_start,
-                        subdfa.starting_state + array_start
-                    )?;
-                    for subdfa_accepting_state in &subdfa.accepting_states {
-                        writeln!(
-                            output,
-                            r#"{indentation}_{subdfa_identifiers_prefix}{} -> _{identifiers_prefix}{} [style="dashed"];"#,
-                            subdfa_accepting_state,
-                            to + array_start
-                        )?;
-                    }
                 }
             }
         }
@@ -1067,20 +1068,16 @@ impl DFA {
         &self,
         from: StateId,
     ) -> Vec<(StrId, StrId, StateId)> {
-        let map = match self.transitions.get(&from) {
-            Some(map) => map,
-            None => return vec![],
-        };
-        let transitions: Vec<(StrId, StrId, StateId)> = map
-            .iter()
+        let transitions: Vec<(StrId, StrId, StateId)> = self
+            .iter_transitions_from(from)
             .filter_map(|(input_id, to)| {
-                let input = self.get_input(*input_id);
+                let input = self.get_input(input_id);
                 match input {
                     Inp::Literal {
                         literal: input,
                         description,
                         ..
-                    } => Some((*input, description.unwrap_or(StrId::EMPTY), *to)),
+                    } => Some((*input, description.unwrap_or(StrId::EMPTY), to)),
                     Inp::Subword { .. } | Inp::Star | Inp::Command { .. } | Inp::Compadd { .. } => {
                         None
                     }
@@ -1091,16 +1088,12 @@ impl DFA {
     }
 
     pub(crate) fn get_command_transitions_from(&self, from: StateId) -> Vec<(StrId, StateId)> {
-        let map = match self.transitions.get(&from) {
-            Some(map) => map,
-            None => return vec![],
-        };
-        let transitions: Vec<(StrId, StateId)> = map
-            .iter()
+        let transitions: Vec<(StrId, StateId)> = self
+            .iter_transitions_from(from)
             .filter_map(|(input_id, to)| {
-                let input = self.get_input(*input_id);
+                let input = self.get_input(input_id);
                 match input {
-                    Inp::Command { cmd, .. } => Some((*cmd, *to)),
+                    Inp::Command { cmd, .. } => Some((*cmd, to)),
                     Inp::Compadd { .. } | Inp::Literal { .. } | Inp::Subword { .. } | Inp::Star => {
                         None
                     }
@@ -1111,16 +1104,12 @@ impl DFA {
     }
 
     pub(crate) fn get_compadd_transitions_from(&self, from: StateId) -> Vec<(StrId, StateId)> {
-        let map = match self.transitions.get(&from) {
-            Some(map) => map,
-            None => return vec![],
-        };
-        let transitions: Vec<(StrId, StateId)> = map
-            .iter()
+        let transitions: Vec<(StrId, StateId)> = self
+            .iter_transitions_from(from)
             .filter_map(|(input_id, to)| {
-                let input = self.get_input(*input_id);
+                let input = self.get_input(input_id);
                 match input {
-                    Inp::Compadd { cmd, .. } => Some((*cmd, *to)),
+                    Inp::Compadd { cmd, .. } => Some((*cmd, to)),
                     Inp::Command { .. } | Inp::Literal { .. } | Inp::Subword { .. } | Inp::Star => {
                         None
                     }
@@ -1131,14 +1120,10 @@ impl DFA {
     }
 
     pub(crate) fn get_subword_transitions_from(&self, from: StateId) -> Vec<(DFAId, StateId)> {
-        let map = match self.transitions.get(&from) {
-            Some(map) => map,
-            None => return vec![],
-        };
-        let transitions: Vec<(DFAId, StateId)> = map
-            .iter()
-            .filter_map(|(input_id, to)| match self.get_input(*input_id) {
-                Inp::Subword { subdfa: dfa, .. } => Some((*dfa, *to)),
+        let transitions: Vec<(DFAId, StateId)> = self
+            .iter_transitions_from(from)
+            .filter_map(|(input_id, to)| match self.get_input(input_id) {
+                Inp::Subword { subdfa: dfa, .. } => Some((*dfa, to)),
                 Inp::Literal { .. } | Inp::Star | Inp::Command { .. } | Inp::Compadd { .. } => None,
             })
             .collect();
@@ -1213,20 +1198,18 @@ impl DFA {
     pub(crate) fn get_subwords(&self, first_id: usize) -> IndexMap<DFAId, usize> {
         let mut unallocated_id = first_id;
         let mut result: IndexMap<DFAId, usize> = Default::default();
-        for (_, tos) in &self.transitions {
-            for (input_id, _) in tos {
-                let dfa = match self.get_input(*input_id) {
-                    Inp::Subword { subdfa, .. } => subdfa,
-                    Inp::Star | Inp::Command { .. } | Inp::Compadd { .. } | Inp::Literal { .. } => {
-                        continue;
-                    }
-                };
-                result.entry(*dfa).or_insert_with(|| {
-                    let save = unallocated_id;
-                    unallocated_id += 1;
-                    save
-                });
-            }
+        for (_, input_id, _) in self.iter_transitions() {
+            let dfa = match self.get_input(input_id) {
+                Inp::Subword { subdfa, .. } => subdfa,
+                Inp::Star | Inp::Command { .. } | Inp::Compadd { .. } | Inp::Literal { .. } => {
+                    continue;
+                }
+            };
+            result.entry(*dfa).or_insert_with(|| {
+                let save = unallocated_id;
+                unallocated_id += 1;
+                save
+            });
         }
         result
     }
@@ -1620,8 +1603,14 @@ mod tests {
             Ok(self.accepting_states.contains(current_state.into()))
         }
 
+        fn transition(&self, from: StateId, input: InpId) -> Option<StateId> {
+            self.iter_transitions_from(from)
+                .find(|(transition_input, _)| *transition_input == input)
+                .map(|(_, to)| to)
+        }
+
         fn has_transition(&self, from: StateId, input: InpId, to: StateId) -> bool {
-            *self.transitions.get(&from).unwrap().get(&input).unwrap() == to
+            self.transition(from, input) == Some(to)
         }
     }
 
@@ -1636,9 +1625,7 @@ mod tests {
         let dfa = DFA::from_regex(regex, &subword_regexes).unwrap();
         let foo = Inp::literal("foo", Rc::clone(&dfa.interner));
         let foo_id = dfa.inputs.find(&foo).unwrap();
-        assert_eq!(dfa.transitions.len(), 2);
-        let tos: IndexMap<InpId, StateId> = IndexMap::from_iter([(foo_id, 2)]);
-        assert_eq!(*dfa.transitions.get(&1).unwrap(), tos);
+        assert_eq!(Vec::from_iter(dfa.iter_transitions()), vec![(1, foo_id, 2)]);
         assert_eq!(dfa.accepting_states, RoaringBitmap::from_iter([2]));
         assert_eq!(dfa.starting_state, 1);
     }
@@ -1903,22 +1890,21 @@ mod tests {
         let e_id = inputs.intern(Inp::literal("e", Rc::clone(&interner)));
         let i_id = inputs.intern(Inp::literal("i", Rc::clone(&interner)));
         let dfa = {
-            let starting_state = 0;
-            let mut transitions: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
-            transitions.entry(0).or_default().insert(f_id, 1);
-            transitions.entry(1).or_default().insert(e_id, 2);
-            transitions.entry(1).or_default().insert(i_id, 4);
-            transitions.entry(2).or_default().insert(e_id, 3);
-            transitions.entry(4).or_default().insert(e_id, 5);
-            let accepting_states = RoaringBitmap::from_iter([3, 5]);
-            DFA {
-                starting_state,
+            let transitions = [
+                (0, f_id, 1),
+                (1, e_id, 2),
+                (1, i_id, 4),
+                (2, e_id, 3),
+                (4, e_id, 5),
+            ];
+            DFA::from_parts(
+                0,
                 transitions,
-                accepting_states,
+                RoaringBitmap::from_iter([3, 5]),
                 inputs,
-                subdfas: DFAInternPool::default(),
+                DFAInternPool::default(),
                 interner,
-            }
+            )
         };
         let minimized = dfa.minimize();
         assert_eq!(minimized.starting_state, 0);
@@ -1958,19 +1944,19 @@ foo DUPLICATED_TERM;
     ) -> DFA {
         let interner = Rc::new(RefCell::new(Interner::default()));
         let mut inputs: InpInternPool = Default::default();
-        let mut result: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
+        let mut result: Vec<(StateId, InpId, StateId)> = Default::default();
         for (from, input, to) in transitions {
             let input_id = inputs.intern(Inp::literal(&input.to_string(), Rc::clone(&interner)));
-            result.entry(*from).or_default().insert(input_id, *to);
+            result.push((*from, input_id, *to));
         }
-        DFA {
+        DFA::from_parts(
             starting_state,
-            transitions: result,
-            accepting_states: RoaringBitmap::from_iter(accepting_states),
+            result,
+            RoaringBitmap::from_iter(accepting_states),
             inputs,
-            subdfas: DFAInternPool::default(),
+            DFAInternPool::default(),
             interner,
-        }
+        )
     }
 
     // Produces DFAs that consist solely of states that are both
@@ -2026,7 +2012,7 @@ foo DUPLICATED_TERM;
     // Walks both DFAs in lockstep, checking they agree on every input sequence.
     fn accept_same_language(left: &DFA, right: &DFA) -> bool {
         let step = |dfa: &DFA, state: Option<StateId>, input: InpId| -> Option<StateId> {
-            dfa.transitions.get(&state?)?.get(&input).copied()
+            dfa.transition(state?, input)
         };
         let is_accepting = |dfa: &DFA, state: Option<StateId>| {
             state.is_some_and(|state| dfa.accepting_states.contains(state))
