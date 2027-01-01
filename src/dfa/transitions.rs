@@ -13,17 +13,44 @@ pub(crate) struct Transitions {
 
 impl Transitions {
     // Groups `(from, input, to)` triples by `from`, keeping the order of transitions of each state.
+    // Counting sort, hence linear and stable.
     pub(crate) fn from_unsorted(
         transitions: impl IntoIterator<Item = (StateId, InpId, StateId)>,
     ) -> Self {
-        let mut transitions: Vec<(StateId, InpId, StateId)> = transitions.into_iter().collect();
-        // Stable, hence the order of each state's transitions is kept
-        transitions.sort_by_key(|(from, _, _)| *from);
-        let mut builder = TransitionsBuilder::default();
-        for (from, input, to) in transitions {
-            builder.push(from, input, to);
+        let transitions: Vec<(StateId, InpId, StateId)> = transitions.into_iter().collect();
+        let Some(max_from) = transitions.iter().map(|(from, _, _)| *from).max() else {
+            return Self::default();
+        };
+        u32::try_from(transitions.len()).expect("too many transitions");
+
+        let mut offsets: Vec<u32> = vec![0; max_from as usize + 2];
+        for (from, _, _) in &transitions {
+            offsets[*from as usize + 1] += 1;
         }
-        builder.build()
+        for state in 1..offsets.len() {
+            offsets[state] += offsets[state - 1];
+        }
+
+        let mut unfilled = offsets.clone();
+        let mut pairs = vec![(InpId(0), 0); transitions.len()];
+        for (from, input, to) in transitions {
+            let index = &mut unfilled[from as usize];
+            pairs[*index as usize] = (input, to);
+            *index += 1;
+        }
+
+        Self { offsets, pairs }
+    }
+
+    // True if no state has two transitions on the same input, as in a deterministic automaton
+    pub(crate) fn has_distinct_inputs(&self) -> bool {
+        self.offsets.windows(2).all(|range| {
+            let pairs = &self.pairs[range[0] as usize..range[1] as usize];
+            pairs
+                .iter()
+                .enumerate()
+                .all(|(i, (input, _))| pairs[..i].iter().all(|(other, _)| other != input))
+        })
     }
 
     pub(crate) fn outgoing(&self, state: StateId) -> &[(InpId, StateId)] {
@@ -66,12 +93,6 @@ impl TransitionsBuilder {
         while self.offsets.len() <= from {
             self.offsets.push(self.num_pairs());
         }
-        debug_assert!(
-            !self.pairs[self.offsets[from] as usize..]
-                .iter()
-                .any(|(existing, _)| *existing == input),
-            "duplicate transition from state {from}"
-        );
         self.pairs.push((input, to));
     }
 
@@ -147,6 +168,16 @@ mod tests {
         assert_eq!(
             builder.build(),
             Transitions::from_unsorted([(3, A, 1), (1, A, 2), (1, B, 3)])
+        );
+    }
+
+    #[test]
+    fn distinct_inputs() {
+        assert!(
+            Transitions::from_unsorted([(1, A, 2), (1, B, 2), (2, A, 1)]).has_distinct_inputs()
+        );
+        assert!(
+            !Transitions::from_unsorted([(1, A, 2), (2, A, 1), (1, A, 3)]).has_distinct_inputs()
         );
     }
 

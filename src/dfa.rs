@@ -56,9 +56,11 @@ impl DFA {
         subdfas: DFAInternPool,
         interner: Rc<RefCell<Interner>>,
     ) -> Self {
+        let transitions = Transitions::from_unsorted(transitions);
+        debug_assert!(transitions.has_distinct_inputs());
         Self {
             starting_state,
-            transitions: Transitions::from_unsorted(transitions),
+            transitions,
             accepting_states,
             inputs,
             subdfas,
@@ -386,9 +388,11 @@ fn dfa_from_regex(
         .map(|(index, _)| state_id_from_index(index))
         .collect();
 
+    let transitions = transitions.build();
+    debug_assert!(transitions.has_distinct_inputs());
     let result = DFA {
         starting_state,
-        transitions: transitions.build(),
+        transitions,
         accepting_states,
         inputs,
         subdfas,
@@ -398,20 +402,16 @@ fn dfa_from_regex(
     Ok(result)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Transition {
-    from: StateId,
-    to: StateId,
-    input: InpId,
-}
+// `(from, input, to)`
+type Triple = (StateId, InpId, StateId);
 
 fn keep_only_states_with_input_transitions(
     starting_state: StateId,
-    transitions: &[Transition],
+    mut transitions: Vec<Triple>,
     accepting_states: &RoaringBitmap,
-) -> (Vec<Transition>, RoaringBitmap) {
+) -> (Vec<Triple>, RoaringBitmap) {
     let states_with_input_transition =
-        RoaringBitmap::from_iter(transitions.iter().map(|transition| transition.to));
+        RoaringBitmap::from_iter(transitions.iter().map(|(_, _, to)| *to));
 
     let alive_accepting_states =
         RoaringBitmap::from_sorted_iter(accepting_states.iter().filter(|state| {
@@ -419,133 +419,66 @@ fn keep_only_states_with_input_transitions(
         }))
         .unwrap();
 
-    let alive_transitions: Vec<Transition> = transitions
-        .iter()
-        .filter(|transition| {
-            if transition.from == starting_state {
-                return true;
-            }
-            if !states_with_input_transition.contains(transition.from)
-                || !states_with_input_transition.contains(transition.to)
-            {
-                return false;
-            }
-            true
-        })
-        .cloned()
-        .collect();
+    transitions.retain(|(from, _, to)| {
+        *from == starting_state
+            || (states_with_input_transition.contains(*from)
+                && states_with_input_transition.contains(*to))
+    });
 
-    (alive_transitions, alive_accepting_states)
+    (transitions, alive_accepting_states)
 }
 
 fn eliminate_nonaccepting_states_without_output_transitions(
-    transitions: &[Transition],
+    mut transitions: Vec<Triple>,
     accepting_states: &RoaringBitmap,
-) -> Vec<Transition> {
+) -> Vec<Triple> {
     let states_with_output_transition =
-        RoaringBitmap::from_iter(transitions.iter().map(|transition| transition.from));
-    let alive_transitions: Vec<Transition> = transitions
-        .iter()
-        .filter(|transition| {
-            accepting_states.contains(transition.to)
-                || states_with_output_transition.contains(transition.to)
-        })
-        .cloned()
-        .collect();
-    alive_transitions
+        RoaringBitmap::from_iter(transitions.iter().map(|(from, _, _)| *from));
+    transitions.retain(|(_, _, to)| {
+        accepting_states.contains(*to) || states_with_output_transition.contains(*to)
+    });
+    transitions
 }
 
+// Numbers states in the order of their first appearance, starting from `starting_state`.
 fn renumber_states(
     starting_state: StateId,
-    transitions: &[Transition],
+    mut transitions: Vec<Triple>,
     accepting_states: &RoaringBitmap,
-) -> (StateId, Vec<Transition>, RoaringBitmap) {
-    let new_from_old_state_id = {
-        let mut new_from_old_state_id: HashMap<StateId, StateId> = Default::default();
-        let mut unallocated_state_id = 0;
-
-        new_from_old_state_id
-            .entry(starting_state)
-            .or_insert_with(|| {
-                let result = unallocated_state_id;
-                unallocated_state_id += 1;
-                result
-            });
-
-        for transition in transitions {
-            new_from_old_state_id
-                .entry(transition.from)
-                .or_insert_with(|| {
-                    let result = unallocated_state_id;
-                    unallocated_state_id += 1;
-                    result
-                });
-            new_from_old_state_id
-                .entry(transition.to)
-                .or_insert_with(|| {
-                    let result = unallocated_state_id;
-                    unallocated_state_id += 1;
-                    result
-                });
+) -> (StateId, Vec<Triple>, RoaringBitmap) {
+    const UNNUMBERED: StateId = StateId::MAX;
+    let num_old_states = transitions
+        .iter()
+        .flat_map(|(from, _, to)| [*from, *to])
+        .chain(accepting_states.iter())
+        .chain([starting_state])
+        .max()
+        .unwrap() as usize
+        + 1;
+    let mut new_from_old_state_id: Vec<StateId> = vec![UNNUMBERED; num_old_states];
+    let mut unallocated_state_id = 0;
+    let mut renumber = |old: StateId| -> StateId {
+        let new = &mut new_from_old_state_id[old as usize];
+        if *new == UNNUMBERED {
+            *new = unallocated_state_id;
+            unallocated_state_id += 1;
         }
-        new_from_old_state_id
+        *new
     };
 
-    let new_starting_state = *new_from_old_state_id.get(&starting_state).unwrap();
-
-    let new_transitions: Vec<Transition> = transitions
-        .iter()
-        .map(|Transition { from, to, input }| Transition {
-            from: *new_from_old_state_id.get(from).unwrap(),
-            to: *new_from_old_state_id.get(to).unwrap(),
-            input: *input,
-        })
-        .collect();
-
-    let new_accepting_states: RoaringBitmap = RoaringBitmap::from_iter(
-        accepting_states
-            .iter()
-            .map(|old| *new_from_old_state_id.get(&old).unwrap()),
-    );
-
-    (new_starting_state, new_transitions, new_accepting_states)
-}
-
-// Transitions grouped by the state they lead to.
-struct IncomingTransitions {
-    // Transitions to `state` are at `offsets[state]..offsets[state + 1]`
-    offsets: Vec<usize>,
-    transitions: Vec<(InpId, StateId)>,
-}
-
-impl IncomingTransitions {
-    fn new(dfa: &DFA, num_states: usize) -> Self {
-        let mut offsets = vec![0; num_states + 1];
-        for (_, _, to) in dfa.iter_transitions() {
-            offsets[to as usize + 1] += 1;
-        }
-        for i in 0..num_states {
-            offsets[i + 1] += offsets[i];
-        }
-
-        let mut unfilled = offsets.clone();
-        let mut transitions = vec![(InpId(0), DEAD_STATE_ID); offsets[num_states]];
-        for (from, input, to) in dfa.iter_transitions() {
-            let index = &mut unfilled[to as usize];
-            transitions[*index] = (input, from);
-            *index += 1;
-        }
-
-        Self {
-            offsets,
-            transitions,
-        }
+    let new_starting_state = renumber(starting_state);
+    for (from, _, to) in &mut transitions {
+        *from = renumber(*from);
+        *to = renumber(*to);
     }
 
-    fn to_state(&self, state: StateId) -> &[(InpId, StateId)] {
-        let state = state as usize;
-        &self.transitions[self.offsets[state]..self.offsets[state + 1]]
-    }
+    let new_accepting_states = RoaringBitmap::from_iter(accepting_states.iter().map(|old| {
+        let new = new_from_old_state_id[old as usize];
+        assert_ne!(new, UNNUMBERED, "accepting state {old} is unreachable");
+        new
+    }));
+
+    (new_starting_state, transitions, new_accepting_states)
 }
 
 // A range of `Partition::states`.  Marked states come first.
@@ -662,7 +595,11 @@ fn partition_states(dfa: &DFA) -> Partition {
 
     // Transitions to the dead state are left out.  That's correct only because *all* the initial
     // blocks are on the worklist, as opposed to all but the largest one.
-    let incoming_transitions = IncomingTransitions::new(dfa, num_states);
+    // Keyed by the target state: `(input, from)` pairs of the transitions leading to each state
+    let incoming_transitions = Transitions::from_unsorted(
+        dfa.iter_transitions()
+            .map(|(from, input, to)| (to, input, from)),
+    );
     let mut worklist: Vec<usize> = (0..partition.blocks.len()).collect();
     let mut transitions_to_block: Vec<(InpId, StateId)> = Default::default();
     let mut marked_blocks: Vec<usize> = Default::default();
@@ -670,7 +607,7 @@ fn partition_states(dfa: &DFA) -> Partition {
         // Collected upfront because the block itself might get split below
         transitions_to_block.clear();
         for state in partition.block_states(block_id) {
-            transitions_to_block.extend_from_slice(incoming_transitions.to_state(*state));
+            transitions_to_block.extend_from_slice(incoming_transitions.outgoing(*state));
         }
         transitions_to_block.sort_unstable_by_key(|(input, from)| (input.0, *from));
 
@@ -719,27 +656,20 @@ fn do_minimize(dfa: DFA) -> DFA {
         accepting_states
     };
 
-    let transitions = {
-        let mut transitions: Vec<Transition> = Default::default();
-        for (from, input, to) in dfa.iter_transitions() {
-            transitions.push(Transition {
-                from,
-                to: representative_id_from_state_id[to as usize],
-                input,
-            });
-        }
-        transitions
-    };
+    let transitions: Vec<Triple> = dfa
+        .iter_transitions()
+        .map(|(from, input, to)| (from, input, representative_id_from_state_id[to as usize]))
+        .collect();
 
     let (transitions, accepting_states) =
-        keep_only_states_with_input_transitions(starting_state, &transitions, &accepting_states);
+        keep_only_states_with_input_transitions(starting_state, transitions, &accepting_states);
     let transitions =
-        eliminate_nonaccepting_states_without_output_transitions(&transitions, &accepting_states);
+        eliminate_nonaccepting_states_without_output_transitions(transitions, &accepting_states);
     let (starting_state, transitions, accepting_states) =
-        renumber_states(starting_state, &transitions, &accepting_states);
+        renumber_states(starting_state, transitions, &accepting_states);
     DFA::from_parts(
         starting_state,
-        transitions.iter().map(|t| (t.from, t.input, t.to)),
+        transitions,
         accepting_states,
         dfa.inputs,
         dfa.subdfas,
