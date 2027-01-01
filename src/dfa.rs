@@ -10,6 +10,9 @@ use crate::intern::{Interner, StrId};
 use crate::regex::{Position, Regex, RegexId, RegexInput, RegexInternPool};
 use crate::{CommandId, Error, LiteralId, Result, StateId};
 
+mod transitions;
+use transitions::{Transitions, TransitionsBuilder};
+
 // Missing transitions implicitly lead to a special, designated "dead" state.
 pub const DEAD_STATE_ID: StateId = 0;
 pub const FIRST_STATE_ID: StateId = 1;
@@ -18,11 +21,11 @@ pub const FIRST_STATE_ID: StateId = 1;
 pub struct DFA {
     pub starting_state: StateId,
 
-    // IndexMap is used to keep complgen deterministic
+    // Iteration order is fully determined by the grammar to keep complgen deterministic
     // https://github.com/adaszko/complgen/issues/60
-    // Accessed only through `iter_transitions*()` and `from_parts()` so that the representation
-    // can change without touching the callers.
-    transitions: IndexMap<StateId, IndexMap<InpId, StateId>>,
+    // Read only through `iter_transitions*()` so that the representation can change without
+    // touching the callers.
+    transitions: Transitions,
     pub accepting_states: RoaringBitmap,
 
     pub inputs: InpInternPool,
@@ -53,13 +56,9 @@ impl DFA {
         subdfas: DFAInternPool,
         interner: Rc<RefCell<Interner>>,
     ) -> Self {
-        let mut transitions_map: IndexMap<StateId, IndexMap<InpId, StateId>> = Default::default();
-        for (from, input, to) in transitions {
-            transitions_map.entry(from).or_default().insert(input, to);
-        }
         Self {
             starting_state,
-            transitions: transitions_map,
+            transitions: Transitions::from_unsorted(transitions),
             accepting_states,
             inputs,
             subdfas,
@@ -104,9 +103,7 @@ impl Eq for DFA {}
 impl std::hash::Hash for DFA {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.starting_state.hash(state);
-        for transition in self.iter_transitions() {
-            transition.hash(state);
-        }
+        self.transitions.hash(state);
         for elem in &self.accepting_states {
             elem.hash(state);
         }
@@ -335,8 +332,8 @@ fn dfa_from_regex(
     let mut follow_state_id_from_position: Vec<Option<StateId>> =
         vec![None; input_id_from_position.len()];
 
-    // `(from, input, to)`, grouped by `from`
-    let mut transitions: Vec<(StateId, InpId, StateId)> = Default::default();
+    // States are processed in the order of their ids, as the builder requires
+    let mut transitions = TransitionsBuilder::default();
     // Positions of the state being processed, paired with their inputs and grouped by input.
     // Each group yields one outgoing transition.  Reused across states to avoid reallocating.
     let mut state_positions: Vec<(InpId, Position)> = Default::default();
@@ -358,7 +355,7 @@ fn dfa_from_regex(
             if is_single_position
                 && let Some(to) = follow_state_id_from_position[first_pos as usize]
             {
-                transitions.push((from, input_id, to));
+                transitions.push(from, input_id, to);
                 continue;
             }
 
@@ -376,7 +373,7 @@ fn dfa_from_regex(
             if is_single_position {
                 follow_state_id_from_position[first_pos as usize] = Some(to);
             }
-            transitions.push((from, input_id, to));
+            transitions.push(from, input_id, to);
         }
         from_index += 1;
     }
@@ -389,14 +386,14 @@ fn dfa_from_regex(
         .map(|(index, _)| state_id_from_index(index))
         .collect();
 
-    let result = DFA::from_parts(
+    let result = DFA {
         starting_state,
-        transitions,
+        transitions: transitions.build(),
         accepting_states,
         inputs,
         subdfas,
-        regex.interner,
-    );
+        interner: regex.interner,
+    };
 
     Ok(result)
 }
@@ -1022,17 +1019,12 @@ impl DFA {
     }
 
     fn iter_transitions_from(&self, from: StateId) -> impl Iterator<Item = (InpId, StateId)> + '_ {
-        self.transitions
-            .get(&from)
-            .into_iter()
-            .flatten()
-            .map(|(input, to)| (*input, *to))
+        self.transitions.outgoing(from).iter().copied()
     }
 
+    // In the increasing order of `from`
     pub(crate) fn iter_transitions(&self) -> impl Iterator<Item = (StateId, InpId, StateId)> + '_ {
-        self.transitions
-            .iter()
-            .flat_map(|(from, tos)| tos.iter().map(|(input, to)| (*from, *input, *to)))
+        self.transitions.iter()
     }
 
     pub(crate) fn get_top_level_literals_decreasing_length(
