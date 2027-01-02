@@ -8,15 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 ### Fixed
 
- * Fix DFA minimization merging inequivalent states in rare cases
+ * Fix DFA minimization merging inequivalent states in rare cases resulting in incorrect completions
 
 ### Changed
 
- * Faster DFA minimization
- * Faster DFA construction
- * Faster regex processing
- * If there are multiple ambiguous subwords in a grammar, the first one in the grammar order is reported
- * DFA states are numbered in the order of discovery, so generated scripts may differ textually
+ * Around 4x speed improvements
+ * Dropped ustr dependency in favor of an interner supporting deallocation
 
 ## 0.11.0
 ### Changed
