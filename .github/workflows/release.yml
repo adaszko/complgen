@@ -10,25 +10,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
       - name: Configure build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-      - name: Build the binaries
-        uses: addnab/docker-run-action@v3
+      - uses: dtolnay/rust-toolchain@stable
         with:
-            image: registry.gitlab.com/rust_musl_docker/image:stable-latest
-            options: -v ${{ github.workspace }}:/workdir -v /home/runner/.cargo/git:/root/.cargo/git -v /home/runner/.cargo/registry:/root/.cargo/registry
-            run: |
-              rustup target add x86_64-unknown-linux-musl
-              cargo build --release --target=x86_64-unknown-linux-musl
-              cp target/x86_64-unknown-linux-musl/release/complgen complgen-x86_64-unknown-linux-musl
-      - uses: softprops/action-gh-release@v1
+          targets: x86_64-unknown-linux-musl
+      # Rust ships the musl libc and startup files itself, so no extra image or packages are needed
+      # as long as no dependency compiles C code.
+      - name: Build the binaries
+        run: |
+          cargo build --release --target=x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/complgen complgen-x86_64-unknown-linux-musl
+      - uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
           files: |
@@ -39,9 +39,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
       - name: Configure build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -57,7 +57,7 @@ jobs:
               rustup target add aarch64-unknown-linux-musl
               cargo build --release
               cp target/aarch64-unknown-linux-musl/release/complgen complgen-aarch64-unknown-linux-musl
-      - uses: softprops/action-gh-release@v1
+      - uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
           files: |
@@ -67,25 +67,23 @@ jobs:
   release-macos-binaries:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
       - name: Configure build cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-      - uses: actions-rs/toolchain@v1
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
-          profile: minimal
-          target: aarch64-apple-darwin
+          targets: aarch64-apple-darwin
       - name: Build the release binaries
         run: |
           cargo build --release --target aarch64-apple-darwin
           cp target/aarch64-apple-darwin/release/complgen complgen-aarch64-apple-darwin
-      - uses: softprops/action-gh-release@v1
+      - uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
           files: |
